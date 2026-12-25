@@ -1,0 +1,35 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+/native/build/
+*.egg-info/
+
+# SECURITY: Never commit WireGuard configs, private keys, or secrets
+*.conf
+*.conf.dpapi
+*.key
+*.pem
+*.p12
+profiles/
+secrets/
+data/
+.env
+.env.*
+
+# Logs & local diagnostics dumps
+*.log
+logs/
+
+# OS & IDE files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
