@@ -197,6 +197,7 @@ jobs:
           }
 
       - name: Run non-privileged pytest suite
+        shell: powershell
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
         run: |
           Set-StrictMode -Version Latest
