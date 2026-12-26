@@ -309,6 +309,44 @@ def test_build_release_workflow_static_guardrails() -> None:
     assert "gh release" not in text.lower()
     assert "softprops/action-gh-release" not in text.lower()
 
+    uses_lines = [
+        line for line in text.splitlines()
+        if re.match(r"^\s*(?:-\s+)?uses:\s+actions/", line)
+    ]
+    assert len(uses_lines) == 11, f"Expected 11 actions/* uses lines, found {len(uses_lines)}"
+    pinned_re = re.compile(r"^\s*(?:-\s+)?uses:\s+actions/[A-Za-z0-9._-]+@[0-9a-f]{40}(?:\s+#.*)?$")
+    for line in uses_lines:
+        assert pinned_re.match(line), f"Unpinned GitHub Action reference: {line!r}"
+
+
+def test_third_party_notice_bundle_complete_and_referenced() -> None:
+    expected_files = (
+        "OpenSSL-3.5.9-LICENSE.txt",
+        "SQLite-3.50.4-NOTICE.txt",
+        "zlib-1.3.1-LICENSE.txt",
+        "Expat-2.8.5-COPYING.txt",
+        "liblzma-COPYING.txt",
+        "libmpdec-LICENSE.txt",
+        "Unicode-15.1.0-LICENSE.txt",
+        "Mesa3D-LICENSE.txt",
+        "Mesa3D-MIT.txt",
+    )
+    notices_dir = REPO_ROOT / "licenses" / "third_party"
+    notices_md = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+
+    for filename in expected_files:
+        path = notices_dir / filename
+        assert path.is_file(), f"Missing third-party notice: {path}"
+        content = path.read_text(encoding="utf-8")
+        assert content.strip(), f"Empty third-party notice: {path}"
+        head = content.lstrip().lower()
+        assert not head.startswith("<!doctype") and not head.startswith("<html"), (
+            f"Third-party notice looks like HTML: {path}"
+        )
+        assert f"licenses/third_party/{filename}" in notices_md, (
+            f"{filename} is not referenced in THIRD_PARTY_NOTICES.md"
+        )
+
 
 def test_gui_core_modules_harden_all_ctypes_windll_calls() -> None:
     import ast

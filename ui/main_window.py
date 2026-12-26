@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_manager import ConfigManager
+from core.version import APP_VERSION
 from core.wireguard_manager import WireGuardManager, WireGuardWorker
 from models.connection import AppSettings, DashboardSnapshot
 from ui.components import SidebarNavButton, load_icon, load_pixmap
@@ -148,7 +149,7 @@ class MainWindow(QMainWindow):
         footer_layout = QVBoxLayout(footer_card)
         footer_layout.setContentsMargins(12, 10, 12, 10)
         footer_layout.setSpacing(4)
-        m_lbl = QLabel("Milestone 4 · Live Telemetry")
+        m_lbl = QLabel(f"MyTunnel {APP_VERSION}")
         m_lbl.setStyleSheet("font-weight: 700; font-size: 11px; color: #22D3EE;")
         p_lbl = QLabel("Zero Telemetry · DPAPI Vault")
         p_lbl.setProperty("role", "muted")

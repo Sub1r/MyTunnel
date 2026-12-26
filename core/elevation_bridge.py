@@ -1033,9 +1033,14 @@ def verify_protected_helper_installation(
         )
 
     if not target_root.exists():
+        remediation = (
+            "Reinstall or repair MyTunnel using the official Windows installer."
+            if getattr(sys, "frozen", False)
+            else "Run scripts\\install_protected_helper.ps1 as Administrator first."
+        )
         raise HelperNotInstalledError(
             f"Protected MyTunnel helper is not installed at '{target_root}'. "
-            "Run scripts\\install_protected_helper.ps1 as Administrator first."
+            f"{remediation}"
         )
     if not target_root.is_dir():
         raise UnsafeHelperPathError(f"Helper install path '{target_root}' is not a directory.")

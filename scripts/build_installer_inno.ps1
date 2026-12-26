@@ -132,11 +132,23 @@ $RequiredCompliance = @(
     "THIRD_PARTY_NOTICES.md",
     "licenses\LGPL-3.0.txt",
     "licenses\GPL-3.0.txt",
-    "docs\QT_RELINKING.md"
+    "docs\QT_RELINKING.md",
+    "licenses\third_party\OpenSSL-3.5.9-LICENSE.txt",
+    "licenses\third_party\SQLite-3.50.4-NOTICE.txt",
+    "licenses\third_party\zlib-1.3.1-LICENSE.txt",
+    "licenses\third_party\Expat-2.8.5-COPYING.txt",
+    "licenses\third_party\liblzma-COPYING.txt",
+    "licenses\third_party\libmpdec-LICENSE.txt",
+    "licenses\third_party\Unicode-15.1.0-LICENSE.txt",
+    "licenses\third_party\Mesa3D-LICENSE.txt",
+    "licenses\third_party\Mesa3D-MIT.txt"
 )
 foreach ($rel in $RequiredCompliance) {
     $compPath = Join-Path $GuiDistPath $rel
     Assert-RegularFile -FilePath $compPath -Label "compliance file '$rel'"
+    if ((Get-Item -LiteralPath $compPath).Length -le 0) {
+        throw "Required compliance file '$rel' is empty: $compPath"
+    }
 }
 
 # 3. Compute SHA-256 digests and verify pinned CPython ZIP

@@ -384,3 +384,26 @@ def test_load_release_pins_module_returns_none_when_absent_and_reraises_other_er
     with pytest.raises(ModuleNotFoundError, match="other_dep") as exc_info:
         mytunnel_app.load_release_pins_module()
     assert exc_info.value.name == "other_dep"
+
+
+def test_verify_protected_helper_installation_missing_dir_message_branches_on_frozen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pf_root = tmp_path / "Program Files"
+    pf_root.mkdir()
+    missing_root = pf_root / "MyTunnel"
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with pytest.raises(eb.HelperNotInstalledError, match="official Windows installer"):
+        eb.verify_protected_helper_installation(
+            program_files_root=pf_root,
+            install_root=missing_root,
+        )
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    with pytest.raises(eb.HelperNotInstalledError, match=r"install_protected_helper\.ps1"):
+        eb.verify_protected_helper_installation(
+            program_files_root=pf_root,
+            install_root=missing_root,
+        )

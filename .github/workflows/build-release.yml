@@ -23,10 +23,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-# Note for future SignPath Foundation integration:
-# Pin all GitHub Actions below (actions/checkout, actions/setup-python,
-# actions/upload-artifact, actions/download-artifact) to verified full 40-char
-# commit SHAs before submitting a SignPath Foundation application.
+# All GitHub Actions below (actions/checkout, actions/setup-python,
+# actions/upload-artifact, actions/download-artifact) are pinned to verified
+# full 40-character commit SHAs for reproducible CI and SignPath readiness.
 
 jobs:
   build-native-launcher:
@@ -37,13 +36,13 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Setup Python 3.13.17 (x64)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13.17"
           architecture: "x64"
@@ -127,9 +126,9 @@ jobs:
       # and regenerate `SHA256SUMS-stage1.txt` from the *signed* launcher.
       # Job 2 MUST hash the final signed launcher when generating `core/_release_pins.py`.
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Upload Stage 1 native launcher artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mytunnel-native-launcher-x64
           retention-days: 14
@@ -147,20 +146,20 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Setup Python 3.13.17 (x64)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13.17"
           architecture: "x64"
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Download Stage 1 native launcher artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: mytunnel-native-launcher-x64
           path: stage1
@@ -241,9 +240,9 @@ jobs:
           Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ASCII
           Get-Content -LiteralPath $sumsPath | Out-Host
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Upload internal unsigned Stage 2 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mytunnel-desktop-onedir-unsigned-x64
           retention-days: 14
@@ -264,20 +263,20 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Download Stage 1 native launcher artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: mytunnel-native-launcher-x64
           path: stage1
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Download Stage 2 desktop GUI artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: mytunnel-desktop-onedir-unsigned-x64
           path: stage2
@@ -366,9 +365,9 @@ jobs:
           Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ASCII
           Get-Content -LiteralPath $sumsPath | Out-Host
 
-      # Pin to full commit SHA before SignPath application.
+      # Pinned to verified commit SHA.
       - name: Upload internal unsigned Stage 3 installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mytunnel-installer-unsigned-x64
           retention-days: 14

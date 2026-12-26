@@ -14,6 +14,17 @@ ISS_PATH = REPO_ROOT / "packaging" / "mytunnel_setup.iss"
 BUILD_INNO_PS1 = REPO_ROOT / "scripts" / "build_installer_inno.ps1"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-release.yml"
 CPYTHON_LICENSE_OUT = REPO_ROOT / "build" / "inno" / "CPython-LICENSE.txt"
+THIRD_PARTY_NOTICE_FILES = (
+    "OpenSSL-3.5.9-LICENSE.txt",
+    "SQLite-3.50.4-NOTICE.txt",
+    "zlib-1.3.1-LICENSE.txt",
+    "Expat-2.8.5-COPYING.txt",
+    "liblzma-COPYING.txt",
+    "libmpdec-LICENSE.txt",
+    "Unicode-15.1.0-LICENSE.txt",
+    "Mesa3D-LICENSE.txt",
+    "Mesa3D-MIT.txt",
+)
 
 
 def _make_pe64_bytes() -> bytes:
@@ -56,7 +67,7 @@ def _run_inno_dry_run(*args: str) -> subprocess.CompletedProcess[str]:
 
 def _create_synthetic_inno_inputs(tmp_path: Path, *, launcher_bytes: bytes | None = None) -> dict[str, str]:
     gui_dir = tmp_path / "gui_dist"
-    (gui_dir / "licenses").mkdir(parents=True)
+    (gui_dir / "licenses" / "third_party").mkdir(parents=True)
     (gui_dir / "docs").mkdir(parents=True)
     (gui_dir / "MyTunnel.exe").write_bytes(_make_pe64_bytes())
     (gui_dir / "LICENSE").write_text("MIT\n", encoding="utf-8")
@@ -64,6 +75,11 @@ def _create_synthetic_inno_inputs(tmp_path: Path, *, launcher_bytes: bytes | Non
     (gui_dir / "licenses" / "LGPL-3.0.txt").write_text("LGPL\n", encoding="utf-8")
     (gui_dir / "licenses" / "GPL-3.0.txt").write_text("GPL\n", encoding="utf-8")
     (gui_dir / "docs" / "QT_RELINKING.md").write_text("# Relinking\n", encoding="utf-8")
+    for notice_name in THIRD_PARTY_NOTICE_FILES:
+        (gui_dir / "licenses" / "third_party" / notice_name).write_text(
+            f"Synthetic notice for {notice_name}.\n",
+            encoding="utf-8",
+        )
 
     installer_ps1 = tmp_path / "install_protected_helper.ps1"
     installer_ps1.write_text("# installer\n", encoding="utf-8")
@@ -217,6 +233,23 @@ def test_build_installer_inno_dry_run_succeeds_and_fails_closed(tmp_path: Path) 
     )
     assert res_pe32.returncode != 0
     assert "AMD64" in (res_pe32.stdout + res_pe32.stderr)
+
+    # 4. Missing third-party notice fails closed
+    fx_missing_notice = _create_synthetic_inno_inputs(tmp_path / "missing_notice")
+    missing_file = Path(fx_missing_notice["gui_dir"]) / "licenses" / "third_party" / "OpenSSL-3.5.9-LICENSE.txt"
+    missing_file.unlink()
+    res_missing_notice = _run_inno_dry_run(
+        "-GuiDistDir", fx_missing_notice["gui_dir"],
+        "-InstallerScript", fx_missing_notice["installer_ps1"],
+        "-HelperPy", fx_missing_notice["helper_py"],
+        "-LauncherExe", fx_missing_notice["launcher_exe"],
+        "-PythonEmbedZip", fx_missing_notice["embed_zip"],
+        "-ExpectedPythonZipSha256", fx_missing_notice["zip_sha"],
+        "-OutputDir", fx_missing_notice["output_dir"],
+        "-WorkDir", str(work_dir),
+    )
+    assert res_missing_notice.returncode != 0
+    assert "OpenSSL-3.5.9-LICENSE.txt" in (res_missing_notice.stdout + res_missing_notice.stderr)
 
 
 def test_build_release_workflow_stage3_guardrails() -> None:

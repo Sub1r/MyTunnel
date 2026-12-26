@@ -216,7 +216,16 @@ $ComplianceFiles = @(
     "THIRD_PARTY_NOTICES.md",
     "licenses\LGPL-3.0.txt",
     "licenses\GPL-3.0.txt",
-    "docs\QT_RELINKING.md"
+    "docs\QT_RELINKING.md",
+    "licenses\third_party\OpenSSL-3.5.9-LICENSE.txt",
+    "licenses\third_party\SQLite-3.50.4-NOTICE.txt",
+    "licenses\third_party\zlib-1.3.1-LICENSE.txt",
+    "licenses\third_party\Expat-2.8.5-COPYING.txt",
+    "licenses\third_party\liblzma-COPYING.txt",
+    "licenses\third_party\libmpdec-LICENSE.txt",
+    "licenses\third_party\Unicode-15.1.0-LICENSE.txt",
+    "licenses\third_party\Mesa3D-LICENSE.txt",
+    "licenses\third_party\Mesa3D-MIT.txt"
 )
 foreach ($rel in $ComplianceFiles) {
     $src = Join-Path $RepoRoot $rel
@@ -292,8 +301,11 @@ foreach ($rel in $ComplianceFiles) {
     if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
         throw "Missing copied compliance file: $dst"
     }
+    if ((Get-Item -LiteralPath $dst).Length -le 0) {
+        throw "Copied compliance file is empty: $dst"
+    }
 }
-Write-Output "[PASS] All 5 compliance/license files present in dist\MyTunnel\."
+Write-Output "[PASS] All $($ComplianceFiles.Count) compliance/license files present and non-empty in dist\MyTunnel\."
 
 Write-Output "[INFO] Running frozen CLI override lockout smoke test..."
 $psi = New-Object System.Diagnostics.ProcessStartInfo
