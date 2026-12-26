@@ -27,10 +27,21 @@ py -3.13 -m venv .venv
 
 ## Running the Desktop Application
 
-- **Honest Baseline Mode (default):**
+- **Honest Baseline Mode (default — UI only, Connect fail-closed):**
   ```powershell
   .\.venv\Scripts\python.exe app.py
   ```
+  This command opens the desktop UI, but **Connect** (and elevated live telemetry) will remain fail-closed because `app.py` defaults both `--expected-launcher-sha256` and `--expected-helper-sha256` to `None`. Attempting to connect without those flags fails with an error requiring an independently trusted `expected_launcher_sha256` SHA-256 pin (and `expected_helper_sha256` is enforced immediately afterward).
+
+- **Launching with Independently Trusted SHA-256 Pins (required for Connect):**
+  Both 64-character hexadecimal SHA-256 pins must come from an independent trusted build, review, or install record stored separately from the installed directory and the writable project directory. Do **not** load pins from `install_manifest.json` or compute a hash from the installed executable to trust it at runtime.
+  ```powershell
+  .\.venv\Scripts\python.exe app.py `
+    --expected-launcher-sha256 "PASTE_TRUSTED_LAUNCHER_SHA256_HERE" `
+    --expected-helper-sha256 "PASTE_TRUSTED_HELPER_SHA256_HERE"
+  ```
+  Replace both placeholders with the independently trusted 64-character hexadecimal SHA-256 digests before running.
+
 - **Development Preview Mode (clearly labelled sample UI placeholders only):**
   ```powershell
   .\.venv\Scripts\python.exe app.py --dev-preview

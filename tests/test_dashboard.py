@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from core import elevated_helper as eh
 from core import elevation_bridge as eb
 from core.config_manager import ConfigManager
+from core.network_info import NetworkLookupError
 from core.wireguard_manager import TunnelStatusSnapshot, WireGuardInstallation, WireGuardManager, WireGuardWorker
 from models.connection import (
     AppSettings,
@@ -26,6 +27,7 @@ from models.connection import (
     DashboardSnapshot,
     HelperOperationResult,
     HelperOutcome,
+    PublicIPInfo,
 )
 from ui import dashboard as ui_dashboard
 from ui.main_window import MainWindow
@@ -2814,3 +2816,675 @@ def test_m4_step3_connect_blocked_while_telemetry_worker_still_shutting_down(
         close_release.set()
         win.close()
         _pump_until(qapp, lambda: not win.dashboard.has_running_operations(), timeout_s=2.0)
+
+
+# --- Public IP Check & Connection Duration Regression Tests ----------------
+
+
+def _diag_row(dash: ui_dashboard.DashboardPages, name: str) -> tuple[str, str]:
+    for row in range(dash.diag_table.rowCount()):
+        item = dash.diag_table.item(row, 0)
+        if item is not None and item.text() == name:
+            status_item = dash.diag_table.item(row, 1)
+            detail_item = dash.diag_table.item(row, 2)
+            return (
+                status_item.text() if status_item else "",
+                detail_item.text() if detail_item else "",
+            )
+    raise AssertionError(f"Diagnostic row {name!r} not found.")
+
+
+class _BlockingNetworkService:
+    """Mock NetworkInfoService for deterministic offline Public IP Check tests."""
+
+    def __init__(
+        self,
+        *,
+        result_ip: str = "1.1.1.1",
+        error: Exception | None = None,
+        service_name: str = "mock.ipify.invalid",
+    ) -> None:
+        self.service_name = service_name
+        self.result_ip = result_ip
+        self.error = error
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.calls = 0
+
+    def fetch_public_ip(self, timeout_seconds: float = 5.0) -> PublicIPInfo:
+        assert timeout_seconds > 0
+        self.calls += 1
+        self.entered.set()
+        assert self.release.wait(timeout=3.0)
+        if self.error is not None:
+            raise self.error
+        return PublicIPInfo(
+            ip_address=self.result_ip,
+            isp_or_org=f"Via {self.service_name} (IPv4)",
+            location="Single lookup at 12:00:00 UTC",
+            checked_at="12:00:00 UTC",
+            is_sample=False,
+        )
+
+
+def test_public_ip_unchanged_repeated_probes_preserve_inflight_and_completed_result(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+
+    # Case A: Profile selected, repeated unchanged DISCONNECTED status probes.
+    with_profile_dir = tmp_path / "with_profile"
+    with_profile_dir.mkdir()
+    cfg, _ = _setup_cfg(with_profile_dir, names=("alpha",))
+    mgr = _make_manager(with_profile_dir, cfg, lambda *_a: (_ for _ in ()).throw(AssertionError("no UAC")))
+    svc = _BlockingNetworkService(result_ip="1.1.1.1")
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+        network_info_service=svc,  # type: ignore[arg-type]
+    )
+    try:
+        dash.ip_refresh_btn.click()
+        assert svc.entered.wait(timeout=2.0)
+        assert dash.ip_refresh_btn.isEnabled() is False
+        assert dash.connect_button.isEnabled() is True
+
+        # Unchanged repeated probes while lookup is in flight.
+        dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+
+        svc.release.set()
+        assert _pump_until(qapp, lambda: not dash._ip_check_jobs, timeout_s=3.0)  # noqa: SLF001
+        assert dash.public_ip_card.value_label.text() == "1.1.1.1"
+        assert _diag_row(dash, "Public IP Check")[0] == "PASS"
+        assert "1.1.1.1" not in dash.log_viewer.toPlainText()
+
+        # Unchanged repeated probes after completion keep PASS intact.
+        dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        assert dash.public_ip_card.value_label.text() == "1.1.1.1"
+        assert _diag_row(dash, "Public IP Check")[0] == "PASS"
+    finally:
+        svc.release.set()
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+    # Case B: No profile imported, repeated unchanged verified-absent global inspections.
+    empty_cfg = ConfigManager(
+        vault_dir=tmp_path / "no_profile" / "vault",
+        protect_fn=lambda b: b"DPAPI:" + b,
+        unprotect_fn=lambda b: b[6:],
+    )
+    empty_mgr = _make_manager(tmp_path / "no_profile", empty_cfg, lambda *_a: (_ for _ in ()).throw(AssertionError("no UAC")))
+    svc_empty = _BlockingNetworkService(result_ip="8.8.8.8")
+    dash_empty = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False),
+        wireguard_manager=empty_mgr,
+        config_manager=empty_cfg,
+        global_tunnel_inspector_fn=lambda: ui_dashboard.GlobalTunnelInspection(
+            checked=True, services=(), adapters=(), detail="No WireGuard tunnels."
+        ),
+        network_info_service=svc_empty,  # type: ignore[arg-type]
+    )
+    try:
+        dash_empty.ip_refresh_btn.click()
+        assert svc_empty.entered.wait(timeout=2.0)
+        dash_empty.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        dash_empty.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+
+        svc_empty.release.set()
+        assert _pump_until(qapp, lambda: not dash_empty._ip_check_jobs, timeout_s=3.0)  # noqa: SLF001
+        assert dash_empty.public_ip_card.value_label.text() == "8.8.8.8"
+        assert _diag_row(dash_empty, "Public IP Check")[0] == "PASS"
+
+        dash_empty.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        assert dash_empty.public_ip_card.value_label.text() == "8.8.8.8"
+        assert _diag_row(dash_empty, "Public IP Check")[0] == "PASS"
+    finally:
+        svc_empty.release.set()
+        dash_empty.begin_shutdown()
+        _pump_until(qapp, lambda: not dash_empty.has_running_operations(), timeout_s=2.0)
+
+
+@pytest.mark.parametrize("outcome_kind", ["result", "error"])
+@pytest.mark.parametrize(
+    "transition_kind",
+    [
+        "connect_start",
+        "disconnect_start",
+        "external_detected",
+        "external_changed",
+        "external_removed",
+        "global_inconclusive",
+        "probe_inconclusive",
+        "probe_exception",
+        "apply_snapshot",
+    ],
+)
+def test_public_ip_discards_stale_lookup_on_tunnel_state_or_identity_change(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome_kind: str,
+    transition_kind: str,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+
+    no_profile = transition_kind in {
+        "external_detected",
+        "external_changed",
+        "external_removed",
+        "global_inconclusive",
+    }
+    if no_profile:
+        cfg = ConfigManager(
+            vault_dir=tmp_path / "vault",
+            protect_fn=lambda b: b"DPAPI:" + b,
+            unprotect_fn=lambda b: b[6:],
+        )
+    else:
+        cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+
+    tunnel_state = {"up": transition_kind in {"disconnect_start", "apply_snapshot"}}
+    probe_mode = {"mode": "normal"}
+    global_insp = {
+        "val": ui_dashboard.GlobalTunnelInspection(
+            checked=True,
+            services=(("ext0", "RUNNING"),) if transition_kind in {"external_changed", "external_removed"} else (),
+            adapters=(),
+            detail="Initial global inspection.",
+        )
+    }
+    block_bridge = threading.Event()
+    entered_bridge = threading.Event()
+
+    def _service_fn(n: str) -> eh.ServiceInspection:
+        if probe_mode["mode"] == "raise":
+            raise RuntimeError("SCM unavailable")
+        if probe_mode["mode"] == "inconclusive":
+            return eh.ServiceInspection(False, n, 0, "Unknown")
+        up = tunnel_state["up"]
+        return eh.ServiceInspection(up, n, eh.SERVICE_RUNNING if up else 0, "RUNNING" if up else "ABSENT")
+
+    def _adapter_fn(_t: str) -> eh.AdapterInspection:
+        if probe_mode["mode"] == "inconclusive":
+            return eh.AdapterInspection(False, False)
+        return eh.AdapterInspection(True, tunnel_state["up"])
+
+    def _bridge_handler(op: str, tun: str, _cfg: bytes | None) -> eb.BridgeResponse:
+        entered_bridge.set()
+        assert block_bridge.wait(timeout=3.0)
+        if op == "CONNECT":
+            tunnel_state["up"] = True
+            return eb.BridgeResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64,
+                outcome="connect_ok", success=True, tunnel_name=tun,
+                service_state="RUNNING", adapter_present=True, adapter_checked=True,
+                runtime_file_retained=True, detail="Connected.",
+            )
+        tunnel_state["up"] = False
+        return eb.BridgeResponse(
+            version="1.0", request_id="c" * 32, session_token="d" * 64,
+            outcome="disconnect_ok", success=True, tunnel_name=tun,
+            service_state="ABSENT", adapter_present=False, adapter_checked=True,
+            runtime_file_retained=False, detail="Disconnected.",
+        )
+
+    mgr = _make_manager(tmp_path, cfg, _bridge_handler, service_fn=_service_fn, adapter_fn=_adapter_fn)
+    svc = _BlockingNetworkService(
+        result_ip="1.1.1.1",
+        error=NetworkLookupError("simulated transient failure") if outcome_kind == "error" else None,
+    )
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+        global_tunnel_inspector_fn=lambda: global_insp["val"],
+        network_info_service=svc,  # type: ignore[arg-type]
+    )
+    try:
+        # Start on-demand Public IP Check and wait until worker thread is blocked inside fetch_public_ip().
+        dash.ip_refresh_btn.click()
+        assert svc.entered.wait(timeout=2.0)
+
+        if transition_kind == "connect_start":
+            assert dash.connect_button.text() == "Connect"
+            assert dash.connect_button.isEnabled() is True
+            dash.connect_button.click()
+            assert entered_bridge.wait(timeout=2.0)
+        elif transition_kind == "disconnect_start":
+            assert dash.connect_button.text() == "Disconnect"
+            assert dash.connect_button.isEnabled() is True
+            dash.connect_button.click()
+            assert entered_bridge.wait(timeout=2.0)
+        elif transition_kind == "external_detected":
+            global_insp["val"] = ui_dashboard.GlobalTunnelInspection(
+                checked=True, services=(("ext0", "RUNNING"),), adapters=(), detail="External detected."
+            )
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "external_changed":
+            global_insp["val"] = ui_dashboard.GlobalTunnelInspection(
+                checked=True, services=(("ext1", "RUNNING"),), adapters=(), detail="External changed."
+            )
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "external_removed":
+            global_insp["val"] = ui_dashboard.GlobalTunnelInspection(
+                checked=True, services=(), adapters=(), detail="External removed."
+            )
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "global_inconclusive":
+            global_insp["val"] = ui_dashboard.GlobalTunnelInspection(
+                checked=False, services=(), adapters=(), detail="Enumeration inconclusive."
+            )
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "probe_inconclusive":
+            probe_mode["mode"] = "inconclusive"
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "probe_exception":
+            probe_mode["mode"] = "raise"
+            dash.refresh_live_state(log_detection=False, probe_tunnel_status=True)
+        elif transition_kind == "apply_snapshot":
+            dash.apply_status_snapshot(
+                TunnelStatusSnapshot(
+                    state=ConnectionState.CONNECTION_FAILED,
+                    tunnel_name="alpha",
+                    service_exists=False,
+                    service_state="Unknown",
+                    adapter_present=False,
+                    adapter_checked=False,
+                    handshake_verified=False,
+                    detail="Inconclusive snapshot.",
+                )
+            )
+
+        # Invalidation must take effect immediately even before the lookup finishes.
+        assert dash.public_ip_card.value_label.text() == "Not checked"
+        assert _diag_row(dash, "Public IP Check")[0] == "PENDING"
+
+        # Now let the stale lookup finish (or raise) and verify it is discarded.
+        svc.release.set()
+        assert _pump_until(qapp, lambda: not dash._ip_check_jobs, timeout_s=3.0)  # noqa: SLF001
+        assert dash.public_ip_card.value_label.text() == "Not checked"
+        diag_status, _diag_detail = _diag_row(dash, "Public IP Check")
+        assert diag_status == "PENDING"
+        assert "1.1.1.1" not in dash.log_viewer.toPlainText()
+        assert "simulated transient failure" not in dash.log_viewer.toPlainText()
+        if outcome_kind == "result":
+            assert "Discarded stale lookup result" in dash.log_viewer.toPlainText()
+        else:
+            assert "Discarded stale lookup error" in dash.log_viewer.toPlainText()
+
+        block_bridge.set()
+        assert _pump_until(qapp, lambda: not dash._jobs, timeout_s=3.0)  # noqa: SLF001
+    finally:
+        svc.release.set()
+        block_bridge.set()
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+
+def test_public_ip_dashboard_rejects_non_global_ip_from_injected_service(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+    mgr = _make_manager(tmp_path, cfg, lambda *_a: (_ for _ in ()).throw(AssertionError("no UAC")))
+    for bad_ip in ("10.0.0.1", "fe80::1%eth0", "::ffff:192.0.2.1"):
+        svc = _BlockingNetworkService(result_ip=bad_ip)
+        svc.release.set()
+        dash = ui_dashboard.DashboardPages(
+            settings=AppSettings(development_preview_mode=False),
+            wireguard_manager=mgr,
+            config_manager=cfg,
+            network_info_service=svc,  # type: ignore[arg-type]
+        )
+        try:
+            dash.ip_refresh_btn.click()
+            assert _pump_until(qapp, lambda: not dash._ip_check_jobs, timeout_s=3.0)  # noqa: SLF001
+            assert dash.public_ip_card.value_label.text() == "Check failed"
+            diag_status, diag_detail = _diag_row(dash, "Public IP Check")
+            assert diag_status == "FAIL"
+            assert bad_ip not in diag_detail
+            assert bad_ip not in dash.log_viewer.toPlainText()
+        finally:
+            dash.begin_shutdown()
+            _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+
+def test_duration_caption_shows_disconnect_in_progress_and_retains_timer(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(ui_dashboard.time, "monotonic", lambda: fake_now["t"])
+
+    cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+    tunnel_up = {"up": False}
+    disconnect_mode = {"fail": True}
+    entered_disconnect = threading.Event()
+    release_disconnect = threading.Event()
+
+    def _bridge_handler(op: str, tun: str, _cfg: bytes | None) -> eb.BridgeResponse:
+        if op == "CONNECT":
+            tunnel_up["up"] = True
+            return eb.BridgeResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64,
+                outcome="connect_ok", success=True, tunnel_name=tun,
+                service_state="RUNNING", adapter_present=True, adapter_checked=True,
+                runtime_file_retained=True, detail="Connected.",
+            )
+        entered_disconnect.set()
+        assert release_disconnect.wait(timeout=3.0)
+        if disconnect_mode["fail"]:
+            return eb.BridgeResponse(
+                version="1.0", request_id="c" * 32, session_token="d" * 64,
+                outcome="cleanup_failed", success=False, tunnel_name=tun,
+                service_state="RUNNING", adapter_present=True, adapter_checked=True,
+                runtime_file_retained=True, detail="Service could not be removed.",
+            )
+        tunnel_up["up"] = False
+        return eb.BridgeResponse(
+            version="1.0", request_id="e" * 32, session_token="f" * 64,
+            outcome="disconnect_ok", success=True, tunnel_name=tun,
+            service_state="ABSENT", adapter_present=False, adapter_checked=True,
+            runtime_file_retained=False, detail="Disconnected.",
+        )
+
+    mgr = _make_manager(
+        tmp_path,
+        cfg,
+        _bridge_handler,
+        service_fn=lambda n: eh.ServiceInspection(
+            tunnel_up["up"], n, eh.SERVICE_RUNNING if tunnel_up["up"] else 0,
+            "RUNNING" if tunnel_up["up"] else "ABSENT",
+        ),
+        adapter_fn=lambda _t: eh.AdapterInspection(True, tunnel_up["up"]),
+    )
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+    )
+    try:
+        # 1. Connect and advance monotonic clock.
+        dash.connect_button.click()
+        assert _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=3.0)
+        assert dash.status_badge.text() == "Tunnel Active"
+        assert dash._connected_started_mono == 100.0  # noqa: SLF001
+        assert dash._duration_timer.isActive() is True  # noqa: SLF001
+        assert dash.duration_card.caption_label.text() == "Active (monitoring stopped)"
+
+        fake_now["t"] = 165.0
+        dash._tick_connection_duration()  # noqa: SLF001
+        assert dash.duration_card.value_label.text() == "00:01:05"
+
+        # 2. Start Disconnect -> DISCONNECTING retains timer and shows "Disconnecting…".
+        dash.connect_button.click()
+        assert entered_disconnect.wait(timeout=2.0)
+        assert dash.status_badge.text() == "Disconnecting"
+        assert dash.duration_card.caption_label.text() == "Disconnecting…"
+        assert dash._connected_started_mono == 100.0  # noqa: SLF001
+        assert dash._duration_timer.isActive() is True  # noqa: SLF001
+
+        fake_now["t"] = 170.0
+        dash._tick_connection_duration()  # noqa: SLF001
+        assert dash.duration_card.value_label.text() == "00:01:10"
+        assert dash.duration_card.caption_label.text() == "Disconnecting…"
+
+        # 3. Unverified/failed Disconnect switches caption to "Preserved (disconnect unverified)".
+        release_disconnect.set()
+        assert _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=3.0)
+        assert dash.status_badge.text() == "Connection Failed"
+        assert dash.duration_card.caption_label.text() == "Preserved (disconnect unverified)"
+        assert dash._connected_started_mono == 100.0  # noqa: SLF001
+        assert dash._duration_timer.isActive() is True  # noqa: SLF001
+
+        # 4. Verified clean Disconnect stops and resets the timer.
+        disconnect_mode["fail"] = False
+        dash.connect_button.click()
+        assert _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=3.0)
+        assert dash.status_badge.text() == "Disconnected"
+        assert dash._connected_started_mono is None  # noqa: SLF001
+        assert dash._duration_timer.isActive() is False  # noqa: SLF001
+        assert dash.duration_card.value_label.text() == "00:00:00"
+        assert dash.duration_card.caption_label.text() == "Session inactive"
+    finally:
+        release_disconnect.set()
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+
+def test_duration_caption_shows_disconnecting_during_deferred_telemetry_stop(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ui.telemetry_worker import MonitoringState, TelemetrySessionWorker
+
+    fake_now = {"t": 50.0}
+    monkeypatch.setattr(ui_dashboard.time, "monotonic", lambda: fake_now["t"])
+
+    cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+    tunnel_up = {"up": True}
+    close_entered = threading.Event()
+    close_release = threading.Event()
+
+    def _bridge_handler(op: str, tun: str, _cfg: bytes | None) -> eb.BridgeResponse:
+        assert op == "DISCONNECT"
+        tunnel_up["up"] = False
+        return eb.BridgeResponse(
+            version="1.0", request_id="a" * 32, session_token="b" * 64,
+            outcome="disconnect_ok", success=True, tunnel_name=tun,
+            service_state="ABSENT", adapter_present=False, adapter_checked=True,
+            runtime_file_retained=False, detail="Disconnected.",
+        )
+
+    mgr = _make_manager(
+        tmp_path,
+        cfg,
+        _bridge_handler,
+        service_fn=lambda n: eh.ServiceInspection(
+            tunnel_up["up"], n, eh.SERVICE_RUNNING if tunnel_up["up"] else 0,
+            "RUNNING" if tunnel_up["up"] else "ABSENT",
+        ),
+        adapter_fn=lambda _t: eh.AdapterInspection(True, tunnel_up["up"]),
+    )
+
+    class _SlowCloseSession:
+        def __init__(self) -> None:
+            self.last_cleanup_status: eb.TelemetryCleanupStatus | None = None
+            self.last_cleanup_warning = ""
+
+        def open(self, tun: str) -> eb.TelemetryResponse:
+            return eb.TelemetryResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64, seq=1,
+                outcome="session_opened", success=True, tunnel_name=tun, service_state="RUNNING",
+                latest_handshakes="", transfer="", exit_code=0, detail="Opened.",
+            )
+
+        def poll(self) -> eb.TelemetryResponse:
+            return eb.TelemetryResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64, seq=2,
+                outcome="telemetry_ok", success=True, tunnel_name="alpha", service_state="RUNNING",
+                latest_handshakes="", transfer="", exit_code=0, detail="",
+            )
+
+        def close(self) -> eb.TelemetryResponse:
+            close_entered.set()
+            assert close_release.wait(timeout=3.0)
+            self.last_cleanup_status = eb.TelemetryCleanupStatus(True, "exited", "")
+            return eb.TelemetryResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64, seq=3,
+                outcome="session_closed", success=True, tunnel_name="alpha", service_state="RUNNING",
+                latest_handshakes="", transfer="", exit_code=0, detail="Closed.",
+            )
+
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+        telemetry_worker_factory=lambda: TelemetrySessionWorker(
+            session_factory=lambda: _SlowCloseSession(),  # type: ignore[arg-type,return-value]
+            poll_interval_ms=2000,
+        ),
+    )
+    try:
+        assert dash.status_badge.text() == "Tunnel Active"
+        assert dash.duration_card.caption_label.text() == "Since detection (start unknown)"
+        dash.start_monitoring_btn.click()
+        assert _pump_until(
+            qapp,
+            lambda: dash._monitoring_state == MonitoringState.MONITORING_ACTIVE,  # noqa: SLF001
+            timeout_s=3.0,
+        )
+        fake_now["t"] = 62.0
+        dash.connect_button.click()
+        assert close_entered.wait(timeout=2.0)
+        assert dash.duration_card.caption_label.text() == "Disconnecting…"
+        assert dash.duration_card.value_label.text() == "00:00:12"
+        assert dash._duration_timer.isActive() is True  # noqa: SLF001
+
+        close_release.set()
+        assert _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=4.0)
+        assert dash.status_badge.text() == "Disconnected"
+        assert dash.duration_card.value_label.text() == "00:00:00"
+        assert dash.duration_card.caption_label.text() == "Session inactive"
+    finally:
+        close_release.set()
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+
+@pytest.mark.parametrize(
+    ("op_kind", "outcome", "expected_caption"),
+    [
+        ("connect", "helper_error", "Connection failed — check IP when ready"),
+        ("connect", "uac_cancelled", "Connection cancelled — check IP when ready"),
+        ("disconnect", "cleanup_failed", "Disconnect failed — check IP when ready"),
+        ("disconnect", "uac_cancelled", "Disconnect cancelled — check IP when ready"),
+        ("disconnect", "not_owned", "Disconnect skipped (not owned) — check IP when ready"),
+    ],
+)
+def test_public_ip_caption_updates_when_connect_or_disconnect_fails_or_cancels(
+    qapp: QApplication,
+    tmp_path: Path,
+    op_kind: str,
+    outcome: str,
+    expected_caption: str,
+) -> None:
+    cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+    tunnel_up = op_kind == "disconnect"
+
+    def _bridge_handler(op: str, tun: str, _cfg: bytes | None) -> eb.BridgeResponse:
+        if outcome == "uac_cancelled":
+            return eb.BridgeResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64,
+                outcome="uac_cancelled", success=False, tunnel_name=tun,
+                service_state="RUNNING" if tunnel_up else "ABSENT",
+                adapter_present=tunnel_up, adapter_checked=True,
+                runtime_file_retained=False, detail="UAC cancelled by user.",
+            )
+        if outcome == "not_owned":
+            return eb.BridgeResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64,
+                outcome="not_owned", success=False, tunnel_name=tun,
+                service_state="RUNNING", adapter_present=True, adapter_checked=True,
+                runtime_file_retained=False, detail="External service not owned.",
+            )
+        if outcome == "cleanup_failed":
+            return eb.BridgeResponse(
+                version="1.0", request_id="a" * 32, session_token="b" * 64,
+                outcome="cleanup_failed", success=False, tunnel_name=tun,
+                service_state="RUNNING", adapter_present=True, adapter_checked=True,
+                runtime_file_retained=True, detail="Cleanup failed.",
+            )
+        raise eb.HelperIntegrityError(
+            "Elevation bridge requires an independently trusted expected_launcher_sha256 SHA-256 pin."
+        )
+
+    mgr = _make_manager(
+        tmp_path,
+        cfg,
+        _bridge_handler,
+        service_fn=lambda n: eh.ServiceInspection(
+            tunnel_up, n, eh.SERVICE_RUNNING if tunnel_up else 0,
+            "RUNNING" if tunnel_up else "ABSENT",
+        ),
+        adapter_fn=lambda _t: eh.AdapterInspection(True, tunnel_up),
+    )
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+    )
+    try:
+        dash.connect_button.click()
+        assert _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=3.0)
+        assert dash.public_ip_card.value_label.text() == "Not checked"
+        assert dash.public_ip_card.caption_label.text() == expected_caption
+        assert "Connecting —" not in dash.public_ip_card.caption_label.text()
+        assert "Disconnecting —" not in dash.public_ip_card.caption_label.text()
+        diag_status, diag_detail = _diag_row(dash, "Public IP Check")
+        assert diag_status == "PENDING"
+        assert expected_caption in diag_detail
+    finally:
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)
+
+
+def test_public_ip_caption_does_not_overwrite_active_lookup_when_connect_fails(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    cfg, _ = _setup_cfg(tmp_path, names=("alpha",))
+    entered_connect = threading.Event()
+    release_connect = threading.Event()
+
+    def _bridge_handler(_op: str, _tun: str, _cfg: bytes | None) -> eb.BridgeResponse:
+        entered_connect.set()
+        assert release_connect.wait(timeout=3.0)
+        raise eb.HelperIntegrityError(
+            "Elevation bridge requires an independently trusted expected_launcher_sha256 SHA-256 pin."
+        )
+
+    mgr = _make_manager(tmp_path, cfg, _bridge_handler)
+    svc = _BlockingNetworkService(result_ip="1.1.1.1")
+    dash = ui_dashboard.DashboardPages(
+        settings=AppSettings(development_preview_mode=False, confirm_before_disconnect=False),
+        wireguard_manager=mgr,
+        config_manager=cfg,
+        network_info_service=svc,  # type: ignore[arg-type]
+    )
+    try:
+        dash.connect_button.click()
+        assert entered_connect.wait(timeout=2.0)
+        # Start a brand-new IP check while Connect is in progress.
+        # Note: refresh_live_state() returns early while _active_operation is set, so
+        # verify the internal pending state before Connect completes, and the card text after.
+        dash.ip_refresh_btn.click()
+        assert svc.entered.wait(timeout=2.0)
+        assert dash._public_ip_info.ip_address == "Checking…"  # noqa: SLF001
+        assert len(dash._ip_check_jobs) == 1  # noqa: SLF001
+
+        release_connect.set()
+        assert _pump_until(qapp, lambda: not dash._jobs, timeout_s=3.0)  # noqa: SLF001
+        # Active lookup must stay intact (not overwritten with "Connection failed") and complete as PASS.
+        assert dash.public_ip_card.value_label.text() == "Checking…"
+
+        svc.release.set()
+        assert _pump_until(qapp, lambda: not dash._ip_check_jobs, timeout_s=3.0)  # noqa: SLF001
+        assert dash.public_ip_card.value_label.text() == "1.1.1.1"
+        assert _diag_row(dash, "Public IP Check")[0] == "PASS"
+    finally:
+        release_connect.set()
+        svc.release.set()
+        dash.begin_shutdown()
+        _pump_until(qapp, lambda: not dash.has_running_operations(), timeout_s=2.0)

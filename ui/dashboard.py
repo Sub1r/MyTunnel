@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,7 @@ from core.elevated_helper import (
     sanitize_detail,
 )
 from core.elevation_bridge import TelemetryBridgeSession
+from core.network_info import NetworkInfoService, NetworkLookupError, validate_global_public_ip
 from core.wireguard_manager import (
     TunnelStatusSnapshot,
     WireGuardInstallation,
@@ -464,6 +466,48 @@ class _WorkerSignalDispatcher(QObject):
         self._dashboard._handle_worker_operation_failed(self._job_id, error_text)
 
 
+class _PublicIpSignalDispatcher(QObject):
+    """GUI-thread receiver forwarding background Public IP Check results cleanly."""
+
+    def __init__(self, dashboard: DashboardPages, job_id: int) -> None:
+        super().__init__(dashboard)
+        self._dashboard = dashboard
+        self._job_id = job_id
+
+    @Slot(object)
+    def on_lookup_finished(self, info: object) -> None:
+        self._dashboard._handle_ip_check_finished(self._job_id, info)
+
+    @Slot(str)
+    def on_lookup_failed(self, error_text: str) -> None:
+        self._dashboard._handle_ip_check_failed(self._job_id, error_text)
+
+
+class _PublicIpWorker(QObject):
+    """Runs one bounded on-demand HTTPS Public IP lookup inside a worker QThread."""
+
+    lookup_finished = Signal(object)
+    lookup_failed = Signal(str)
+
+    def __init__(self, service: NetworkInfoService, timeout_seconds: float = 5.0) -> None:
+        super().__init__()
+        self._service = service
+        self._timeout_seconds = timeout_seconds
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            info = self._service.fetch_public_ip(timeout_seconds=self._timeout_seconds)
+        except NetworkLookupError as exc:
+            self.lookup_failed.emit(sanitize_detail(str(exc)))
+        except Exception as exc:
+            self.lookup_failed.emit(
+                sanitize_detail(f"Public IP check failed ({type(exc).__name__}).")
+            )
+        else:
+            self.lookup_finished.emit(info)
+
+
 class _WorkerTaskRelay(QObject):
     """Executes a worker operation inside the destination `QThread` event loop."""
 
@@ -530,7 +574,7 @@ def build_dev_preview_snapshot() -> DashboardSnapshot:
             DiagnosticCheck("WireGuard Installation", "PENDING", "Development Preview — disable preview in Settings to inspect real host."),
             DiagnosticCheck("Windows Tunnel Service", "PENDING", "Development Preview — sample placeholder service."),
             DiagnosticCheck("Latest Handshake", "PENDING", "Development Preview — real wg.exe polling arrives in Milestone 4."),
-            DiagnosticCheck("Public IP Check", "PENDING", "Development Preview — real HTTPS lookup arrives in Milestone 5."),
+            DiagnosticCheck("Public IP Check", "PENDING", "Development Preview — on-demand check disabled in preview mode."),
         ],
         is_dev_preview=True,
     )
@@ -556,6 +600,10 @@ def build_live_snapshot(
     monitoring_detail: str = "",
     monitoring_warning: str | None = None,
     monitoring_refreshed_at: str = "--",
+    connected_seconds: int = 0,
+    public_ip: PublicIPInfo | None = None,
+    public_ip_diag_status: str = "PENDING",
+    public_ip_diag_detail: str | None = None,
 ) -> DashboardSnapshot:
     """Build an authentic host snapshot from WireGuard detection, DPAPI vault, and tunnel state."""
     active_profile: TunnelProfile | None = None
@@ -744,9 +792,11 @@ def build_live_snapshot(
             else "No unconfirmed telemetry helper shutdown warnings.",
         ),
         DiagnosticCheck(
-            "Public IP & Leak Check",
-            "PENDING",
-            "On-demand HTTPS Public IP lookup will be implemented in Milestone 5.",
+            "Public IP Check",
+            public_ip_diag_status,
+            sanitize_detail(public_ip_diag_detail)
+            if public_ip_diag_detail
+            else "On-demand only (single HTTPS lookup; not a complete DNS or IPv4/IPv6 leak check).",
         ),
     ]
 
@@ -778,12 +828,16 @@ def build_live_snapshot(
         cleanup_warning=sanitize_detail(cleanup_warning) if cleanup_warning else None,
         profiles=profiles,
         transfer=effective_transfer,
-        connected_seconds=0,
-        public_ip=PublicIPInfo(
-            ip_address="Not checked",
-            isp_or_org="Milestone 5 pending",
-            location="--",
-            checked_at="--",
+        connected_seconds=max(0, int(connected_seconds)),
+        public_ip=(
+            public_ip
+            if public_ip is not None
+            else PublicIPInfo(
+                ip_address="Not checked",
+                isp_or_org="On-demand HTTPS check",
+                location="--",
+                checked_at="--",
+            )
         ),
         diagnostics=diagnostics,
         is_dev_preview=False,
@@ -798,6 +852,8 @@ class DashboardPages(QWidget):
     all_operations_finished = Signal()
 
     MAX_STARTUP_UNRESOLVED_CHECKS = 40
+    _CONNECTING_IP_REASON = "Connecting — check IP again after connection completes"
+    _DISCONNECTING_IP_REASON = "Disconnecting — check IP again after disconnect completes"
 
     def __init__(
         self,
@@ -809,6 +865,7 @@ class DashboardPages(QWidget):
         parent: QWidget | None = None,
         *,
         telemetry_worker_factory: Callable[[], TelemetrySessionWorker] | None = None,
+        network_info_service: NetworkInfoService | None = None,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
     ) -> None:
@@ -822,6 +879,7 @@ class DashboardPages(QWidget):
         )
         self._worker_factory = worker_factory
         self._telemetry_worker_factory = telemetry_worker_factory
+        self._network_info_service = network_info_service or NetworkInfoService()
         self._expected_helper_sha256 = expected_helper_sha256
         self._expected_launcher_sha256 = expected_launcher_sha256
         self._global_tunnel_inspector_fn = global_tunnel_inspector_fn
@@ -831,9 +889,11 @@ class DashboardPages(QWidget):
         self._shutting_down: bool = False
         self._jobs: dict[int, dict[str, object]] = {}
         self._telemetry_jobs: dict[int, dict[str, object]] = {}
+        self._ip_check_jobs: dict[int, dict[str, object]] = {}
         self._retained_qobjects: list[tuple[object, object | None, object | None]] = []
         self._next_job_id: int = 1
         self._next_telemetry_job_id: int = 1
+        self._next_ip_check_job_id: int = 1
 
         self._tunnel_state: ConnectionState | None = None
         self._tunnel_detail: str | None = None
@@ -843,6 +903,23 @@ class DashboardPages(QWidget):
         self._adapter_present: bool = False
         self._external_tunnels: tuple[str, ...] = ()
         self._cleanup_warning: str | None = None
+
+        self._connected_started_mono: float | None = None
+        self._connected_started_from_detection: bool = False
+        self._connected_tunnel_name: str | None = None
+        self._tunnel_state_generation: int = 0
+
+        self._public_ip_info: PublicIPInfo = PublicIPInfo(
+            ip_address="Not checked",
+            isp_or_org=f"On-demand via {self._network_info_service.service_name}",
+            location="--",
+            checked_at="--",
+        )
+        self._ip_check_diag_status: str = "PENDING"
+        self._ip_check_diag_detail: str = (
+            f"Not checked (on-demand via {self._network_info_service.service_name}; "
+            "single HTTPS lookup is not a complete DNS or IPv4/IPv6 leak check)."
+        )
 
         self._monitoring_state: MonitoringState = MonitoringState.MONITORING_STOPPED
         self._monitoring_detail: str = (
@@ -857,6 +934,10 @@ class DashboardPages(QWidget):
         self._preview_tick_timer = QTimer(self)
         self._preview_tick_timer.setInterval(1000)
         self._preview_tick_timer.timeout.connect(self._tick_dev_preview)
+
+        self._duration_timer = QTimer(self)
+        self._duration_timer.setInterval(1000)
+        self._duration_timer.timeout.connect(self._tick_connection_duration)
 
         self._cleanup_retry_timer = QTimer(self)
         self._cleanup_retry_timer.setSingleShot(True)
@@ -1015,7 +1096,14 @@ class DashboardPages(QWidget):
         self.ip_refresh_btn.setProperty("role", "secondary")
         self.ip_refresh_btn.clicked.connect(self._on_check_ip_clicked)
 
-        self.public_ip_card = MetricCard("Public IP Address", "Not checked", "Milestone 5 pending")
+        self.public_ip_card = MetricCard(
+            "Public IP Address",
+            "Not checked",
+            "On-demand HTTPS check",
+        )
+        self.public_ip_card.setToolTip(
+            "Single on-demand HTTPS lookup; not a complete DNS or IPv4/IPv6 leak check."
+        )
         ip_header = QHBoxLayout()
         ip_header.addStretch()
         ip_header.addWidget(self.ip_refresh_btn)
@@ -1268,11 +1356,147 @@ class DashboardPages(QWidget):
     # --- Public State Refresh, Shutdown & Worker Lifecycle ------------------
 
     def has_running_operations(self) -> bool:
-        """Return True while any control or telemetry background QThread has not finished."""
+        """Return True while any control, telemetry, or IP check background QThread has not finished."""
         return bool(
             self._jobs
             or self._telemetry_jobs
+            or self._ip_check_jobs
             or self._pending_disconnect_tunnel is not None
+        )
+
+    def _current_connected_seconds(self) -> int:
+        if self._connected_started_mono is None:
+            return 0
+        return max(0, int(time.monotonic() - self._connected_started_mono))
+
+    def _start_duration_clock(self, tunnel_name: str, *, from_detection: bool) -> None:
+        self._connected_started_mono = time.monotonic()
+        self._connected_started_from_detection = bool(from_detection)
+        self._connected_tunnel_name = tunnel_name
+        if not self._shutting_down and not self.settings.development_preview_mode:
+            if not self._duration_timer.isActive():
+                self._duration_timer.start()
+
+    def _ensure_duration_clock_for_active_tunnel(self, tunnel_name: str, *, from_detection: bool) -> None:
+        if (
+            self._connected_started_mono is None
+            or self._connected_tunnel_name != tunnel_name
+        ):
+            self._start_duration_clock(tunnel_name, from_detection=from_detection)
+        elif not self._shutting_down and not self.settings.development_preview_mode:
+            if not self._duration_timer.isActive():
+                self._duration_timer.start()
+
+    def _reset_duration_clock(self) -> None:
+        self._connected_started_mono = None
+        self._connected_started_from_detection = False
+        self._connected_tunnel_name = None
+        if self._duration_timer.isActive():
+            self._duration_timer.stop()
+
+    def _observed_tunnel_signature(
+        self,
+    ) -> tuple[ConnectionState | None, str | None, tuple[str, ...]]:
+        """Return observed tunnel state, active tunnel identity, and sorted external tunnels."""
+        return (
+            self._tunnel_state,
+            self._active_tunnel_name,
+            tuple(sorted(self._external_tunnels)),
+        )
+
+    def _maybe_invalidate_public_ip_for_observation(
+        self,
+        previous_signature: tuple[ConnectionState | None, str | None, tuple[str, ...]],
+        reason: str = "Tunnel state changed — check again",
+    ) -> None:
+        """Invalidate Public IP only when observed tunnel state or identity actually changed."""
+        if previous_signature[0] is None:
+            return
+        if self._observed_tunnel_signature() != previous_signature:
+            self._invalidate_public_ip_for_tunnel_transition(reason)
+
+    def _invalidate_public_ip_for_tunnel_transition(self, reason: str) -> None:
+        """Advance tunnel generation and clear displayed Public IP even if a lookup is in flight."""
+        self._tunnel_state_generation += 1
+        clean_reason = sanitize_detail(reason)
+        self._public_ip_info = PublicIPInfo(
+            ip_address="Not checked",
+            isp_or_org=clean_reason,
+            location="--",
+            checked_at="--",
+        )
+        self._ip_check_diag_status = "PENDING"
+        self._ip_check_diag_detail = (
+            f"{clean_reason} (on-demand via {self._network_info_service.service_name}; "
+            "single HTTPS lookup is not a complete DNS or IPv4/IPv6 leak check)."
+        )
+
+    def _set_public_ip_pending_reason_if_transitioning(self, reason: str) -> None:
+        """Replace a stale Connecting/Disconnecting caption when an operation fails or is cancelled."""
+        if self._ip_check_jobs:
+            return
+        if (
+            self._ip_check_diag_status == "PENDING"
+            and self._public_ip_info.ip_address == "Not checked"
+            and self._public_ip_info.isp_or_org in (
+                self._CONNECTING_IP_REASON,
+                self._DISCONNECTING_IP_REASON,
+            )
+        ):
+            clean_reason = sanitize_detail(reason)
+            self._public_ip_info = PublicIPInfo(
+                ip_address="Not checked",
+                isp_or_org=clean_reason,
+                location="--",
+                checked_at="--",
+            )
+            self._ip_check_diag_detail = (
+                f"{clean_reason} (on-demand via {self._network_info_service.service_name}; "
+                "single HTTPS lookup is not a complete DNS or IPv4/IPv6 leak check)."
+            )
+
+    def _format_duration_caption(
+        self,
+        *,
+        is_tunnel_up: bool,
+        state: ConnectionState | None = None,
+    ) -> str:
+        if self._connected_started_mono is None:
+            return "Session inactive"
+        effective_state = state if state is not None else self._snapshot.state
+        if (
+            effective_state == ConnectionState.DISCONNECTING
+            or self._active_operation == "disconnect"
+            or self._pending_disconnect_tunnel is not None
+        ):
+            return "Disconnecting…"
+        if not is_tunnel_up:
+            return "Preserved (disconnect unverified)"
+        if self._connected_started_from_detection:
+            return "Since detection (start unknown)"
+        if self._monitoring_state == MonitoringState.MONITORING_ACTIVE:
+            return "Active (monitoring on)"
+        return "Active (monitoring stopped)"
+
+    def _tick_connection_duration(self) -> None:
+        if (
+            self._shutting_down
+            or self._snapshot.is_dev_preview
+            or self._connected_started_mono is None
+        ):
+            if self._duration_timer.isActive():
+                self._duration_timer.stop()
+            return
+        is_tunnel_up = self._snapshot.state in (
+            ConnectionState.TUNNEL_ACTIVE,
+            ConnectionState.HANDSHAKE_ESTABLISHED,
+            ConnectionState.CONNECTED,
+        )
+        elapsed = self._current_connected_seconds()
+        self._snapshot.connected_seconds = elapsed
+        self.duration_card.set_metric(
+            format_duration(elapsed),
+            self._format_duration_caption(is_tunnel_up=is_tunnel_up, state=self._snapshot.state),
         )
 
     @property
@@ -1369,6 +1593,16 @@ class DashboardPages(QWidget):
 
     def _build_restored_snapshot(self, prev_snapshot: DashboardSnapshot, combined_detail: str) -> DashboardSnapshot:
         """Rebuild a snapshot using restored authoritative evidence and a sanitized detail message."""
+        updated_diags = [
+            DiagnosticCheck(
+                "Public IP Check",
+                self._ip_check_diag_status,
+                sanitize_detail(self._ip_check_diag_detail),
+            )
+            if check.name == "Public IP Check"
+            else check
+            for check in prev_snapshot.diagnostics
+        ]
         return DashboardSnapshot(
             state=prev_snapshot.state,
             status_detail=sanitize_detail(combined_detail),
@@ -1385,17 +1619,18 @@ class DashboardPages(QWidget):
             cleanup_warning=self._cleanup_warning,
             profiles=prev_snapshot.profiles,
             transfer=prev_snapshot.transfer,
-            connected_seconds=prev_snapshot.connected_seconds,
-            public_ip=prev_snapshot.public_ip,
-            diagnostics=prev_snapshot.diagnostics,
+            connected_seconds=self._current_connected_seconds(),
+            public_ip=self._public_ip_info,
+            diagnostics=updated_diags,
             is_dev_preview=prev_snapshot.is_dev_preview,
         )
 
     def begin_shutdown(self) -> None:
-        """Mark dashboard shutting down, stop telemetry asynchronously, and wait safely."""
+        """Mark dashboard shutting down, stop timers and telemetry asynchronously, and wait safely."""
         self._shutting_down = True
         self._pending_disconnect_tunnel = None
         self._preview_tick_timer.stop()
+        self._duration_timer.stop()
         if self._telemetry_jobs:
             self._request_stop_active_telemetry(reason="shutdown")
             self.append_log("[Shutdown] Waiting cleanly for active telemetry session to close...")
@@ -1404,6 +1639,8 @@ class DashboardPages(QWidget):
             self._tunnel_detail = (
                 "Shutting down — waiting safely for the active tunnel operation to finish..."
             )
+        if self._ip_check_jobs:
+            self.append_log("[Shutdown] Waiting cleanly for active Public IP check to finish...")
         self.apply_snapshot(self._snapshot)
 
     def refresh_live_state(
@@ -1431,6 +1668,7 @@ class DashboardPages(QWidget):
                     active_profile = profiles[0]
             self._selected_profile_name = active_profile.name if active_profile is not None else None
 
+            prev_sig = self._observed_tunnel_signature()
             if not installation.installed:
                 self._tunnel_state = ConnectionState.WIREGUARD_MISSING
                 self._service_state = "Not checked"
@@ -1439,6 +1677,7 @@ class DashboardPages(QWidget):
                 self._active_tunnel_name = None
                 self._external_tunnels = ()
                 self._tunnel_detail = installation.detail
+                self._reset_duration_clock()
             elif probe_tunnel_status:
                 target_name = (
                     self._active_tunnel_name
@@ -1455,6 +1694,8 @@ class DashboardPages(QWidget):
                 self._cleanup_warning = mgr_warning
                 if self._tunnel_state == ConnectionState.DISCONNECTED:
                     self._tunnel_state = ConnectionState.CONNECTION_FAILED
+
+            self._maybe_invalidate_public_ip_for_observation(prev_sig)
 
             if (
                 self._last_telemetry_metrics is not None
@@ -1500,6 +1741,10 @@ class DashboardPages(QWidget):
                 monitoring_detail=self._monitoring_detail,
                 monitoring_warning=combined_mon_warn,
                 monitoring_refreshed_at=refreshed_at,
+                connected_seconds=self._current_connected_seconds(),
+                public_ip=self._public_ip_info,
+                public_ip_diag_status=self._ip_check_diag_status,
+                public_ip_diag_detail=self._ip_check_diag_detail,
             )
             if log_detection:
                 self.append_log(f"[Detection] {installation.detail}")
@@ -1508,6 +1753,7 @@ class DashboardPages(QWidget):
 
     def _inspect_all_tunnels_when_no_profile(self) -> GlobalTunnelInspection:
         """Authoritatively check whether any WireGuard tunnel service/adapter exists without inventing a name."""
+        prev_sig = self._observed_tunnel_signature()
         inspector = (
             self._global_tunnel_inspector_fn
             if self._global_tunnel_inspector_fn is not None
@@ -1531,6 +1777,7 @@ class DashboardPages(QWidget):
             self._tunnel_detail = sanitize_detail(
                 inspection.detail or "Authoritative global WireGuard tunnel inspection was inconclusive."
             )
+            self._maybe_invalidate_public_ip_for_observation(prev_sig)
             return inspection
 
         if inspection.services or inspection.adapters:
@@ -1550,6 +1797,7 @@ class DashboardPages(QWidget):
                 f"Detected existing WireGuard tunnel(s) outside MyTunnel selection ({', '.join(external_names)}). "
                 "Left untouched."
             )
+            self._maybe_invalidate_public_ip_for_observation(prev_sig)
             return inspection
 
         self._external_tunnels = ()
@@ -1562,6 +1810,8 @@ class DashboardPages(QWidget):
         else:
             self._tunnel_state = ConnectionState.DISCONNECTED
             self._tunnel_detail = None
+            self._reset_duration_clock()
+        self._maybe_invalidate_public_ip_for_observation(prev_sig)
         return inspection
 
     def _evaluate_status_snapshot(self, status_snap: TunnelStatusSnapshot) -> ConnectionState:
@@ -1610,6 +1860,7 @@ class DashboardPages(QWidget):
 
     def _probe_and_update_status(self, tunnel_name: str) -> TunnelStatusSnapshot:
         """Query authoritative SCM + adapter state without UAC and apply strictly."""
+        prev_sig = self._observed_tunnel_signature()
         try:
             status_snap = self.wireguard_manager.query_tunnel_status(tunnel_name, use_bridge=False)
         except Exception as exc:
@@ -1619,6 +1870,7 @@ class DashboardPages(QWidget):
             self._adapter_checked = False
             self._adapter_present = False
             self._tunnel_detail = msg
+            self._maybe_invalidate_public_ip_for_observation(prev_sig)
             return TunnelStatusSnapshot(
                 state=ConnectionState.CONNECTION_FAILED,
                 tunnel_name=tunnel_name,
@@ -1638,12 +1890,20 @@ class DashboardPages(QWidget):
         self._tunnel_state = evaluated
         if evaluated == ConnectionState.DISCONNECTED:
             self._active_tunnel_name = None
+            self._reset_duration_clock()
         elif evaluated in (ConnectionState.TUNNEL_ACTIVE, ConnectionState.CONNECTING):
             self._active_tunnel_name = status_snap.tunnel_name
+            if evaluated == ConnectionState.TUNNEL_ACTIVE:
+                self._ensure_duration_clock_for_active_tunnel(
+                    status_snap.tunnel_name,
+                    from_detection=True,
+                )
         elif evaluated == ConnectionState.CONNECTION_FAILED and (
             status_snap.service_exists or status_snap.adapter_present or self._cleanup_warning
         ):
             self._active_tunnel_name = status_snap.tunnel_name
+
+        self._maybe_invalidate_public_ip_for_observation(prev_sig)
 
         if evaluated == ConnectionState.CONNECTION_FAILED and not status_snap.detail:
             self._tunnel_detail = "Authoritative service or adapter inspection was inconsistent or inconclusive."
@@ -1653,6 +1913,7 @@ class DashboardPages(QWidget):
 
     def apply_status_snapshot(self, status_snap: TunnelStatusSnapshot) -> None:
         """Render an externally obtained `TunnelStatusSnapshot` using explicit evidence checks."""
+        prev_sig = self._observed_tunnel_signature()
         self._service_state = status_snap.service_state or "Unknown"
         self._adapter_checked = bool(status_snap.adapter_checked)
         self._adapter_present = bool(status_snap.adapter_checked and status_snap.adapter_present)
@@ -1661,12 +1922,19 @@ class DashboardPages(QWidget):
         self._tunnel_state = evaluated
         if evaluated == ConnectionState.TUNNEL_ACTIVE:
             self._active_tunnel_name = status_snap.tunnel_name
+            self._ensure_duration_clock_for_active_tunnel(
+                status_snap.tunnel_name,
+                from_detection=True,
+            )
         elif evaluated == ConnectionState.DISCONNECTED:
             self._active_tunnel_name = None
+            self._reset_duration_clock()
         elif evaluated == ConnectionState.CONNECTION_FAILED and (
             status_snap.service_exists or status_snap.adapter_present or self._cleanup_warning
         ):
             self._active_tunnel_name = status_snap.tunnel_name
+
+        self._maybe_invalidate_public_ip_for_observation(prev_sig)
 
         self._tunnel_detail = sanitize_detail(
             status_snap.detail or "Authoritative service or adapter inspection was inconsistent or inconclusive."
@@ -1812,6 +2080,15 @@ class DashboardPages(QWidget):
             else snapshot.public_ip.isp_or_org
         )
         self.public_ip_card.set_metric(snapshot.public_ip.ip_address, ip_caption)
+        if snapshot.is_dev_preview:
+            self.ip_refresh_btn.setText("Check IP")
+            self.ip_refresh_btn.setEnabled(not self._shutting_down)
+        elif self._ip_check_jobs:
+            self.ip_refresh_btn.setText("Checking…")
+            self.ip_refresh_btn.setEnabled(False)
+        else:
+            self.ip_refresh_btn.setText("Check IP")
+            self.ip_refresh_btn.setEnabled(not self._shutting_down)
         self.download_card.set_metric(
             format_bytes(snapshot.transfer.rx_bytes),
             format_rate(snapshot.transfer.rx_rate_bps),
@@ -1822,12 +2099,36 @@ class DashboardPages(QWidget):
         )
         if snapshot.is_dev_preview:
             duration_caption = "Sample timer"
-        elif is_tunnel_up and self._monitoring_state == MonitoringState.MONITORING_ACTIVE:
-            duration_caption = "Live monitoring active"
-        elif is_tunnel_up:
-            duration_caption = "Monitoring inactive"
+            self.duration_card.setToolTip("Sample preview timer (no real WireGuard tunnel).")
         else:
-            duration_caption = "Session inactive"
+            duration_caption = self._format_duration_caption(
+                is_tunnel_up=is_tunnel_up,
+                state=snapshot.state,
+            )
+            if self._connected_started_mono is not None and (
+                snapshot.state == ConnectionState.DISCONNECTING
+                or self._active_operation == "disconnect"
+                or self._pending_disconnect_tunnel is not None
+            ):
+                self.duration_card.setToolTip(
+                    "Disconnect in progress; retaining elapsed time until service and adapter removal are verified."
+                )
+            elif self._connected_started_mono is not None and not is_tunnel_up:
+                self.duration_card.setToolTip(
+                    "Disconnect was not verified; preserving elapsed time for the active session."
+                )
+            elif self._connected_started_mono is not None and self._connected_started_from_detection:
+                self.duration_card.setToolTip(
+                    "Tunnel was already active when MyTunnel detected it; "
+                    "tracking elapsed time from detection (true start time unknown)."
+                )
+            elif self._connected_started_mono is not None:
+                self.duration_card.setToolTip(
+                    "Tracking elapsed time with a monotonic clock since verified Connect "
+                    "(continues whether live telemetry is running or stopped)."
+                )
+            else:
+                self.duration_card.setToolTip("No active tunnel session.")
         self.duration_card.set_metric(
             format_duration(snapshot.connected_seconds),
             duration_caption,
@@ -2228,6 +2529,25 @@ class DashboardPages(QWidget):
             )
             self._adapter_present = transition_adapter_present
 
+            # Invalidate any displayed or in-flight Public IP Check as soon as a tunnel operation starts.
+            self._invalidate_public_ip_for_tunnel_transition(
+                self._CONNECTING_IP_REASON
+                if op_kind == "connect"
+                else self._DISCONNECTING_IP_REASON
+            )
+            snap.connected_seconds = self._current_connected_seconds()
+            snap.public_ip = self._public_ip_info
+            snap.diagnostics = [
+                DiagnosticCheck(
+                    "Public IP Check",
+                    self._ip_check_diag_status,
+                    sanitize_detail(self._ip_check_diag_detail),
+                )
+                if check.name == "Public IP Check"
+                else check
+                for check in snap.diagnostics
+            ]
+
             self.apply_snapshot(snap)
             self.append_log(
                 f"[{'Connect' if op_kind == 'connect' else 'Disconnect'}] Started background worker for '{target_name}'."
@@ -2288,6 +2608,11 @@ class DashboardPages(QWidget):
                 f"{prev_detail} | {err_msg}" if prev_detail else err_msg
             )
             self._tunnel_detail = combined_detail
+            self._set_public_ip_pending_reason_if_transitioning(
+                "Connection failed — check IP when ready"
+                if op_kind == "connect"
+                else "Disconnect failed — check IP when ready"
+            )
             self.append_log(f"[Worker Setup Error] {err_msg}")
             self.apply_snapshot(self._build_restored_snapshot(prev_snapshot, combined_detail))
             return False
@@ -2432,6 +2757,8 @@ class DashboardPages(QWidget):
                 f"Tunnel Active — Service RUNNING and Wintun adapter present for '{tunnel}' "
                 "(live monitoring stopped; click 'Start Live Monitoring' for handshake & rates)."
             )
+            self._start_duration_clock(tunnel, from_detection=False)
+            self._invalidate_public_ip_for_tunnel_transition("Tunnel connected — check again")
             self.append_log(f"[Connect] Tunnel Active for '{tunnel}' (service RUNNING, adapter present).")
             return
 
@@ -2439,6 +2766,9 @@ class DashboardPages(QWidget):
             self._restore_evidence(previous_evidence)
             if mgr_warning:
                 self._cleanup_warning = mgr_warning
+            self._set_public_ip_pending_reason_if_transitioning(
+                "Connection cancelled — check IP when ready"
+            )
             self.append_log(
                 "[Connect] Elevation cancelled by user; preserved previous state "
                 f"({self._tunnel_state.value if self._tunnel_state else 'Unknown'})."
@@ -2467,6 +2797,9 @@ class DashboardPages(QWidget):
         self._cleanup_warning = mgr_warning or retained_warn
         self._tunnel_detail = sanitize_detail(
             result.detail or "Tunnel activation did not verify both RUNNING service and present adapter."
+        )
+        self._set_public_ip_pending_reason_if_transitioning(
+            "Connection failed — check IP when ready"
         )
         self.append_log(f"[Connect] Failed ({result.outcome.value}): {self._tunnel_detail}")
 
@@ -2511,6 +2844,8 @@ class DashboardPages(QWidget):
             self._tunnel_detail = sanitize_detail(
                 result.detail or f"Disconnected — Tunnel '{target_name}' removed and cleanup verified."
             )
+            self._reset_duration_clock()
+            self._invalidate_public_ip_for_tunnel_transition("Tunnel disconnected — check again")
             self.append_log(f"[Disconnect] Cleanly disconnected '{target_name}'.")
             return
 
@@ -2519,6 +2854,9 @@ class DashboardPages(QWidget):
             self._restore_evidence(previous_evidence)
             if mgr_warning:
                 self._cleanup_warning = mgr_warning
+            self._set_public_ip_pending_reason_if_transitioning(
+                "Disconnect cancelled — check IP when ready"
+            )
             self.append_log(
                 "[Disconnect] Elevation cancelled by user; preserved previous state "
                 f"({self._tunnel_state.value if self._tunnel_state else 'Unknown'})."
@@ -2544,6 +2882,9 @@ class DashboardPages(QWidget):
             self._cleanup_warning = mgr_warning
             self._tunnel_detail = sanitize_detail(
                 result.detail or f"Service '{target_name}' is not owned by MyTunnel and was left untouched."
+            )
+            self._set_public_ip_pending_reason_if_transitioning(
+                "Disconnect skipped (not owned) — check IP when ready"
             )
             self.append_log(f"[Disconnect] Not owned by MyTunnel: {self._tunnel_detail}")
             return
@@ -2574,6 +2915,9 @@ class DashboardPages(QWidget):
         )
         self._cleanup_warning = sanitize_detail(warn) if warn else None
         self._tunnel_detail = sanitize_detail(result.detail or "Disconnect verification failed.")
+        self._set_public_ip_pending_reason_if_transitioning(
+            "Disconnect failed — check IP when ready"
+        )
         self.append_log(f"[Disconnect] Failed ({result.outcome.value}): {self._tunnel_detail}")
 
     def _handle_worker_operation_failed(self, job_id: int, error_text: str) -> None:
@@ -2583,12 +2927,18 @@ class DashboardPages(QWidget):
                 return
             job["settled"] = True
 
+        op_kind = str(job["kind"]) if job is not None else self._active_operation
         self._active_operation = None
         clean_msg = sanitize_detail(error_text or "Unexpected worker error.")
         self._tunnel_state = ConnectionState.CONNECTION_FAILED
         self._service_state = "Unknown"
         self._adapter_checked = False
         self._tunnel_detail = clean_msg
+        self._set_public_ip_pending_reason_if_transitioning(
+            "Disconnect failed — check IP when ready"
+            if op_kind == "disconnect"
+            else "Connection failed — check IP when ready"
+        )
         self.append_log(f"[Worker Error] {clean_msg}")
         self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
 
@@ -2641,6 +2991,11 @@ class DashboardPages(QWidget):
             if not self._shutting_down:
                 self._tunnel_state = ConnectionState.CONNECTION_FAILED
                 self._tunnel_detail = "Tunnel worker stopped without reporting a completion result."
+                self._set_public_ip_pending_reason_if_transitioning(
+                    "Disconnect failed — check IP when ready"
+                    if str(job["kind"]) == "disconnect"
+                    else "Connection failed — check IP when ready"
+                )
                 self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
 
         dispatcher = job.get("dispatcher")
@@ -2675,7 +3030,12 @@ class DashboardPages(QWidget):
         self._jobs.pop(job_id, None)
         if not self._shutting_down:
             self.start_monitoring_btn.setEnabled(self._can_start_monitoring())
-        if not self._jobs and not self._telemetry_jobs and self._pending_disconnect_tunnel is None:
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
             self.all_operations_finished.emit()
         return True
 
@@ -2713,6 +3073,11 @@ class DashboardPages(QWidget):
             f"{prev_detail} | {err_msg}" if prev_detail else err_msg
         )
         self._tunnel_detail = combined_detail
+        self._set_public_ip_pending_reason_if_transitioning(
+            "Disconnect failed — check IP when ready"
+            if op_kind == "disconnect"
+            else "Connection failed — check IP when ready"
+        )
 
         dispatcher = job.get("dispatcher")
         if isinstance(dispatcher, QObject):
@@ -2751,7 +3116,12 @@ class DashboardPages(QWidget):
         self._jobs.pop(job_id, None)
         if not self._shutting_down and isinstance(prev_snapshot, DashboardSnapshot):
             self.apply_snapshot(self._build_restored_snapshot(prev_snapshot, combined_detail))
-        if not self._jobs and not self._telemetry_jobs and self._pending_disconnect_tunnel is None:
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
             self.all_operations_finished.emit()
 
     # --- Dedicated Telemetry Worker Lifecycle (Milestone 4, Step 3) ---------
@@ -3176,7 +3546,12 @@ class DashboardPages(QWidget):
 
         if not self._shutting_down:
             self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
-        if not self._jobs and not self._telemetry_jobs and self._pending_disconnect_tunnel is None:
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
             self.all_operations_finished.emit()
         return True
 
@@ -3235,7 +3610,12 @@ class DashboardPages(QWidget):
                 self._start_worker_operation("disconnect", pending_tunnel)
         if not self._shutting_down:
             self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
-        if not self._jobs and not self._telemetry_jobs and self._pending_disconnect_tunnel is None:
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
             self.all_operations_finished.emit()
 
     @Slot()
@@ -3327,6 +3707,49 @@ class DashboardPages(QWidget):
                     continue
             need_retry = True
 
+        for job_id, job in list(self._ip_check_jobs.items()):
+            if job.get("finished_signaled"):
+                if not self._finalize_ip_check_job_if_stopped(job_id):
+                    need_retry = True
+                continue
+            if not job.get("startup_unresolved"):
+                continue
+
+            thread = job["thread"]
+            try:
+                is_running = bool(hasattr(thread, "isRunning") and thread.isRunning())  # type: ignore[attr-defined]
+            except Exception:
+                is_running = False
+            if job.get("thread_started_seen") or is_running:
+                job["startup_unresolved"] = False
+                job["startup_checks"] = 0
+                continue
+
+            try:
+                is_finished = bool(hasattr(thread, "isFinished") and thread.isFinished())  # type: ignore[attr-defined]
+            except Exception:
+                is_finished = False
+            if is_finished:
+                job["startup_unresolved"] = False
+                job["finished_signaled"] = True
+                if not self._finalize_ip_check_job_if_stopped(job_id):
+                    need_retry = True
+                continue
+
+            checks = int(job.get("startup_checks", 0)) + 1
+            job["startup_checks"] = checks
+            if checks >= self.MAX_STARTUP_UNRESOLVED_CHECKS:
+                try:
+                    stopped = bool(thread.wait(0)) if hasattr(thread, "wait") else False  # type: ignore[attr-defined]
+                    still_running = bool(hasattr(thread, "isRunning") and thread.isRunning())  # type: ignore[attr-defined]
+                except Exception:
+                    stopped = False
+                    still_running = True
+                if stopped and not still_running and not job.get("thread_started_seen"):
+                    self._resolve_dead_ip_check_startup_job(job_id)
+                    continue
+            need_retry = True
+
         if need_retry and not self._cleanup_retry_timer.isActive():
             self._cleanup_retry_timer.start()
 
@@ -3399,6 +3822,9 @@ class DashboardPages(QWidget):
             # Coordinate telemetry shutdown asynchronously BEFORE starting WireGuard Disconnect.
             if self._telemetry_jobs:
                 self._pending_disconnect_tunnel = target_tunnel
+                self._invalidate_public_ip_for_tunnel_transition(
+                    self._DISCONNECTING_IP_REASON
+                )
                 self.append_log(
                     f"[Disconnect] Stopping live monitoring before disconnecting '{target_tunnel}'."
                 )
@@ -3425,15 +3851,373 @@ class DashboardPages(QWidget):
     def _on_stop_monitoring_clicked(self) -> None:
         self.stop_monitoring(reason="user_stopped")
 
+    def _find_ip_check_job_by_sender(self, sender: object, key: str) -> dict[str, object] | None:
+        if sender is not None:
+            for job in self._ip_check_jobs.values():
+                if job.get(key) is sender:
+                    return job
+        return None
+
     def _on_check_ip_clicked(self) -> None:
+        if self._shutting_down:
+            return
         if self._snapshot.is_dev_preview:
             self.append_log("[Dev Preview] Sample Public IP refreshed (203.0.113.42 SAMPLE).")
             return
-        QMessageBox.information(
+        if self._ip_check_jobs:
+            return
+
+        service_name = self._network_info_service.service_name
+        reply = QMessageBox.question(
             self,
-            "Milestone 5 Pending",
-            "Live Public IP verification over HTTPS will be implemented in Milestone 5.",
+            "Public IP Check",
+            f"Run a single on-demand HTTPS lookup to {service_name}?\n\n"
+            f"• {service_name} will see your current public IP address.\n"
+            "• This checks only one outbound connection and is NOT a complete "
+            "DNS or IPv4/IPv6 leak check.\n"
+            "• MyTunnel does not log or save the returned IP address.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._start_public_ip_check()
+
+    def _start_public_ip_check(self) -> None:
+        if self._shutting_down or self._ip_check_jobs:
+            return
+
+        job_id = self._next_ip_check_job_id
+        self._next_ip_check_job_id += 1
+        service = self._network_info_service
+        tunnel_generation = self._tunnel_state_generation
+
+        thread: QThread | None = None
+        worker: _PublicIpWorker | None = None
+        relay: _WorkerTaskRelay | None = None
+        dispatcher: _PublicIpSignalDispatcher | None = None
+        destroyed_tags: set[str] = set()
+        worker_moved = False
+        relay_moved = False
+        job: dict[str, object] | None = None
+
+        try:
+            thread = QThread(self)
+            worker = _PublicIpWorker(service, timeout_seconds=5.0)
+            relay = _WorkerTaskRelay(worker.run)
+            dispatcher = _PublicIpSignalDispatcher(self, job_id)
+
+            worker.moveToThread(thread)
+            worker_moved = True
+            relay.moveToThread(thread)
+            relay_moved = True
+
+            worker.destroyed.connect(lambda _obj=None, s=destroyed_tags: s.add("worker"))
+            relay.destroyed.connect(lambda _obj=None, s=destroyed_tags: s.add("relay"))
+            worker.lookup_finished.connect(
+                dispatcher.on_lookup_finished,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            worker.lookup_failed.connect(
+                dispatcher.on_lookup_failed,
+                Qt.ConnectionType.QueuedConnection,
+            )
+            thread.started.connect(relay.execute)
+            relay.completed.connect(worker.deleteLater)
+            relay.completed.connect(relay.deleteLater)
+            relay.completed.connect(thread.quit)
+
+            job = {
+                "id": job_id,
+                "tunnel_generation": tunnel_generation,
+                "thread": thread,
+                "worker": worker,
+                "relay": relay,
+                "dispatcher": dispatcher,
+                "destroyed_tags": destroyed_tags,
+                "worker_moved": worker_moved,
+                "relay_moved": relay_moved,
+                "settled": False,
+                "finished_signaled": False,
+                "thread_started_seen": False,
+                "startup_unresolved": False,
+                "startup_checks": 0,
+            }
+            self._ip_check_jobs[job_id] = job
+            thread.started.connect(self._on_ip_check_thread_started)
+            thread.finished.connect(self._on_ip_check_thread_finished)
+        except Exception as exc:
+            self._ip_check_jobs.pop(job_id, None)
+            if isinstance(dispatcher, QObject):
+                dispatcher.deleteLater()
+            if worker_moved or relay_moved:
+                self._retained_qobjects.append(
+                    (
+                        thread,
+                        worker if worker_moved else None,
+                        relay if relay_moved else None,
+                    )
+                )
+            else:
+                if isinstance(worker, QObject):
+                    worker.deleteLater()
+                if isinstance(relay, QObject):
+                    relay.deleteLater()
+                if isinstance(thread, QObject):
+                    thread.deleteLater()
+            err_msg = sanitize_detail(f"Failed starting Public IP Check ({type(exc).__name__}).")
+            self._ip_check_diag_status = "FAIL"
+            self._ip_check_diag_detail = err_msg
+            self._public_ip_info = PublicIPInfo(
+                ip_address="Check failed",
+                isp_or_org=err_msg,
+                location="--",
+                checked_at="--",
+            )
+            self.append_log(f"[Public IP Check] {err_msg}")
+            self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
+            return
+
+        self._public_ip_info = PublicIPInfo(
+            ip_address="Checking…",
+            isp_or_org=sanitize_detail(f"Requesting {service.service_name}…"),
+            location="--",
+            checked_at="--",
+        )
+        self._ip_check_diag_status = "PENDING"
+        self._ip_check_diag_detail = (
+            f"Checking via {service.service_name} (single HTTPS lookup; "
+            "not a complete DNS or IPv4/IPv6 leak check)."
+        )
+        self.append_log(
+            f"[Public IP Check] Requesting single HTTPS lookup from {service.service_name}…"
+        )
+        self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
+
+        start_error: Exception | None = None
+        try:
+            thread.start()
+        except Exception as exc:
+            start_error = exc
+
+        if start_error is not None and job is not None:
+            try:
+                is_running = bool(thread.isRunning())
+            except Exception:
+                is_running = True
+            if is_running or job.get("thread_started_seen"):
+                return
+            job["startup_unresolved"] = True
+            job["startup_checks"] = 0
+            if not self._cleanup_retry_timer.isActive():
+                self._cleanup_retry_timer.start()
+            err_msg = sanitize_detail(
+                f"Public IP Check thread start reported an error ({type(start_error).__name__}); "
+                "verifying inactive state before cleanup."
+            )
+            self.append_log(f"[Public IP Check] {err_msg}")
+
+    def _handle_ip_check_finished(self, job_id: int, info: object) -> None:
+        job = self._ip_check_jobs.get(job_id)
+        if job is None or job.get("settled"):
+            return
+        job["settled"] = True
+        if self._shutting_down:
+            return
+        if int(job.get("tunnel_generation", -1)) != self._tunnel_state_generation:
+            self.append_log(
+                "[Public IP Check] Discarded stale lookup result because tunnel state changed (IP not logged)."
+            )
+            return
+
+        if not isinstance(info, PublicIPInfo):
+            self._handle_ip_check_failed_body("Public IP Check returned an invalid result.")
+            return
+
+        try:
+            canonical_ip, ip_family = validate_global_public_ip(info.ip_address)
+        except NetworkLookupError as exc:
+            self._handle_ip_check_failed_body(str(exc))
+            return
+
+        validated_info = PublicIPInfo(
+            ip_address=canonical_ip,
+            isp_or_org=sanitize_detail(info.isp_or_org or f"Via {self._network_info_service.service_name} ({ip_family})"),
+            location=sanitize_detail(info.location),
+            checked_at=sanitize_detail(info.checked_at),
+            is_sample=False,
+        )
+        self._public_ip_info = validated_info
+        self._ip_check_diag_status = "PASS"
+        self._ip_check_diag_detail = sanitize_detail(
+            f"Completed via {self._network_info_service.service_name} at {validated_info.checked_at} "
+            "(single HTTPS lookup; not a complete DNS or IPv4/IPv6 leak check; IP not logged)."
+        )
+        # Never log or persist the returned IP address.
+        self.append_log(
+            f"[Public IP Check] Lookup completed via {self._network_info_service.service_name} "
+            f"at {validated_info.checked_at} (IP not logged)."
+        )
+        self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
+
+    def _handle_ip_check_failed_body(self, error_text: str) -> None:
+        clean = sanitize_detail(error_text or "Public IP Check failed.")
+        self._public_ip_info = PublicIPInfo(
+            ip_address="Check failed",
+            isp_or_org=clean,
+            location="--",
+            checked_at="--",
+        )
+        self._ip_check_diag_status = "FAIL"
+        self._ip_check_diag_detail = sanitize_detail(
+            f"{clean} (single HTTPS lookup; not a complete DNS or IPv4/IPv6 leak check)."
+        )
+        self.append_log(f"[Public IP Check] Failed: {clean}")
+        self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
+
+    def _handle_ip_check_failed(self, job_id: int, error_text: str) -> None:
+        job = self._ip_check_jobs.get(job_id)
+        if job is None or job.get("settled"):
+            return
+        job["settled"] = True
+        if self._shutting_down:
+            return
+        if int(job.get("tunnel_generation", -1)) != self._tunnel_state_generation:
+            self.append_log(
+                "[Public IP Check] Discarded stale lookup error because tunnel state changed."
+            )
+            return
+        self._handle_ip_check_failed_body(error_text)
+
+    @Slot()
+    def _on_ip_check_thread_started(self) -> None:
+        job = self._find_ip_check_job_by_sender(self.sender(), "thread")
+        if job is not None:
+            job["thread_started_seen"] = True
+            if job.get("startup_unresolved"):
+                job["startup_unresolved"] = False
+                job["startup_checks"] = 0
+
+    @Slot()
+    def _on_ip_check_thread_finished(self) -> None:
+        job = self._find_ip_check_job_by_sender(self.sender(), "thread")
+        if job is None:
+            return
+        job["startup_unresolved"] = False
+        job["finished_signaled"] = True
+        self._finalize_ip_check_job_if_stopped(int(job["id"]))
+
+    def _finalize_ip_check_job_if_stopped(self, job_id: int) -> bool:
+        job = self._ip_check_jobs.get(job_id)
+        if job is None:
+            return True
+
+        thread = job["thread"]
+        if hasattr(thread, "wait"):
+            stopped = bool(thread.wait(50))  # type: ignore[attr-defined]
+        else:
+            stopped = not (hasattr(thread, "isRunning") and bool(thread.isRunning()))  # type: ignore[attr-defined]
+
+        if not stopped:
+            if not self._cleanup_retry_timer.isActive():
+                self._cleanup_retry_timer.start()
+            return False
+
+        if not job.get("settled"):
+            job["settled"] = True
+            if (
+                not self._shutting_down
+                and int(job.get("tunnel_generation", -1)) == self._tunnel_state_generation
+            ):
+                self._handle_ip_check_failed_body(
+                    "Public IP Check stopped without returning a result."
+                )
+
+        dispatcher = job.get("dispatcher")
+        if isinstance(dispatcher, QObject):
+            dispatcher.deleteLater()
+
+        worker = job.get("worker")
+        relay = job.get("relay")
+        raw_tags = job.get("destroyed_tags")
+        destroyed_tags = raw_tags if isinstance(raw_tags, set) else set()
+        worker_destroyed = self._is_qobject_destroyed(worker, "worker", destroyed_tags)
+        relay_destroyed = self._is_qobject_destroyed(relay, "relay", destroyed_tags)
+
+        if worker_destroyed and relay_destroyed:
+            if hasattr(thread, "deleteLater"):
+                thread.deleteLater()  # type: ignore[attr-defined]
+        else:
+            self._retained_qobjects.append(
+                (
+                    thread,
+                    None if worker_destroyed else worker,
+                    None if relay_destroyed else relay,
+                )
+            )
+            self.append_log(
+                "[Public IP Check Cleanup] Thread stopped before Qt confirmed worker/relay destruction; "
+                "retaining references safely without cross-thread deletion."
+            )
+
+        self._ip_check_jobs.pop(job_id, None)
+        if not self._shutting_down:
+            self.refresh_live_state(log_detection=False, probe_tunnel_status=False)
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
+            self.all_operations_finished.emit()
+        return True
+
+    def _resolve_dead_ip_check_startup_job(self, job_id: int) -> None:
+        job = self._ip_check_jobs.get(job_id)
+        if job is None:
+            return
+        thread = job["thread"]
+        worker = job.get("worker")
+        relay = job.get("relay")
+        worker_moved = bool(job.get("worker_moved"))
+        relay_moved = bool(job.get("relay_moved"))
+        raw_tags = job.get("destroyed_tags")
+        destroyed_tags = raw_tags if isinstance(raw_tags, set) else set()
+
+        dispatcher = job.get("dispatcher")
+        if isinstance(dispatcher, QObject):
+            dispatcher.deleteLater()
+
+        worker_destroyed = self._is_qobject_destroyed(worker, "worker", destroyed_tags)
+        relay_destroyed = self._is_qobject_destroyed(relay, "relay", destroyed_tags)
+        retain_worker = worker_moved and not worker_destroyed
+        retain_relay = relay_moved and not relay_destroyed
+
+        if retain_worker or retain_relay:
+            self._retained_qobjects.append(
+                (thread, worker if retain_worker else None, relay if retain_relay else None)
+            )
+        else:
+            if hasattr(thread, "deleteLater"):
+                thread.deleteLater()  # type: ignore[attr-defined]
+        if not worker_moved and isinstance(worker, QObject):
+            worker.deleteLater()
+        if not relay_moved and isinstance(relay, QObject):
+            relay.deleteLater()
+
+        self._ip_check_jobs.pop(job_id, None)
+        if (
+            not self._shutting_down
+            and int(job.get("tunnel_generation", -1)) == self._tunnel_state_generation
+        ):
+            self._handle_ip_check_failed_body("Public IP Check thread failed to start.")
+        if (
+            not self._jobs
+            and not self._telemetry_jobs
+            and not self._ip_check_jobs
+            and self._pending_disconnect_tunnel is None
+        ):
+            self.all_operations_finished.emit()
 
     def _on_import_profile_clicked(self) -> None:
         if self._snapshot.is_dev_preview or self._are_profile_controls_locked():
@@ -3489,6 +4273,7 @@ class DashboardPages(QWidget):
             return
         self.settings.development_preview_mode = enabled
         if enabled:
+            self._duration_timer.stop()
             self._preview_tick_timer.start()
             self.append_log("[Settings] Development Preview Mode enabled (sample placeholders only).")
         else:
