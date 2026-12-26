@@ -167,6 +167,7 @@ USERS_SID_STR = "S-1-5-32-545"
 ALLOWED_INSTALL_SIDS = frozenset({*ALLOWED_RUNTIME_SIDS, USERS_SID_STR})
 USERS_READ_EXECUTE_MASK = 0x001200A9  # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE (incl. SYNCHRONIZE)
 SE_DACL_PRESENT = 0x0004
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
 LAUNCHER_FILENAME = "mytunnel_launcher.exe"
 CONTROL_ACTION = "ipc"
@@ -862,8 +863,8 @@ def _read_handle_owner_and_dacl(
 
 def _inspect_protected_file_acl_win32(file_path: Path) -> None:
     """Open `file_path` without following reparse points and validate its owner/DACL on handle."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    advapi32 = ctypes.WinDLL("advapi32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -903,8 +904,8 @@ def _inspect_protected_file_acl_win32(file_path: Path) -> None:
 
 def _inspect_install_directory_acl_win32(dir_path: Path) -> None:
     """Open handle to `dir_path` without following reparse points and validate its DACL."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    advapi32 = ctypes.WinDLL("advapi32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p,
         ctypes.c_uint32,
@@ -1209,6 +1210,176 @@ def verify_protected_helper_installation(
     )
 
 
+def _normalize_optional_signer(expected_launcher_signer: str | None) -> str | None:
+    """Validate an optional expected Authenticode signer CN/display name."""
+    if expected_launcher_signer is None:
+        return None
+    if not isinstance(expected_launcher_signer, str):
+        raise HelperIntegrityError("expected_launcher_signer must be a string when provided.")
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in expected_launcher_signer):
+        raise HelperIntegrityError("expected_launcher_signer must be a non-empty ASCII name.")
+    cleaned = expected_launcher_signer.strip()
+    if not cleaned:
+        raise HelperIntegrityError("expected_launcher_signer must be a non-empty ASCII name.")
+    return cleaned
+
+
+def verify_authenticode_signature_win32(file_path: Path, expected_signer_subject: str) -> None:
+    """Verify valid Authenticode signature, cache-only chain-excluding-root revocation, and exact leaf CN.
+
+    Uses `WTD_CACHE_ONLY_URL_RETRIEVAL` so verification performs no outbound OCSP/CRL network requests.
+    Fails closed on non-Windows hosts, invalid/untrusted/revoked signatures, or signer mismatch.
+    """
+    expected_cn = _normalize_optional_signer(expected_signer_subject)
+    if expected_cn is None:
+        raise HelperIntegrityError("Authenticode verification requires a non-empty expected signer.")
+    if sys.platform != "win32":
+        raise HelperIntegrityError("Authenticode verification requires Windows.")
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _WINTRUST_FILE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", ctypes.c_uint32),
+            ("pcwszFilePath", ctypes.c_wchar_p),
+            ("hFile", ctypes.c_void_p),
+            ("pgKnownSubject", ctypes.c_void_p),
+        ]
+
+    class _WINTRUST_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", ctypes.c_uint32),
+            ("pPolicyCallbackData", ctypes.c_void_p),
+            ("pSIPClientData", ctypes.c_void_p),
+            ("dwUIChoice", ctypes.c_uint32),
+            ("fdwRevocationChecks", ctypes.c_uint32),
+            ("dwUnionChoice", ctypes.c_uint32),
+            ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+            ("dwStateAction", ctypes.c_uint32),
+            ("hWVTStateData", ctypes.c_void_p),
+            ("pwszURLReference", ctypes.c_wchar_p),
+            ("dwProvFlags", ctypes.c_uint32),
+            ("dwUIContext", ctypes.c_uint32),
+            ("pSignatureSettings", ctypes.c_void_p),
+        ]
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_uint32),
+            ("dwHighDateTime", ctypes.c_uint32),
+        ]
+
+    class _CRYPT_PROVIDER_CERT(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", ctypes.c_uint32),
+            ("pCert", ctypes.c_void_p),
+        ]
+
+    class _CRYPT_PROVIDER_SGNR(ctypes.Structure):
+        _fields_ = [
+            ("cbStruct", ctypes.c_uint32),
+            ("sftVerifyAsOf", _FILETIME),
+            ("csCertChain", ctypes.c_uint32),
+            ("pasCertChain", ctypes.c_void_p),
+        ]
+
+    action_guid = _GUID(
+        0x00AAC56B,
+        0xCD44,
+        0x11D0,
+        (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+    )
+    invalid_hwnd = ctypes.c_void_p(-1)
+    wtd_ui_none = 2
+    wtd_revoke_none = 0
+    wtd_choice_file = 1
+    wtd_stateaction_verify = 1
+    wtd_stateaction_close = 2
+    wtd_revocation_check_chain_exclude_root = 0x00000080
+    wtd_cache_only_url_retrieval = 0x00001000
+    wtd_disable_md2_md4 = 0x00002000
+    cert_name_attr_type = 3
+    sz_oid_common_name = ctypes.c_char_p(b"2.5.4.3")
+
+    wintrust = ctypes.WinDLL("wintrust.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    crypt32 = ctypes.WinDLL("crypt32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+
+    wintrust.WinVerifyTrust.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(_WINTRUST_DATA)]
+    wintrust.WinVerifyTrust.restype = ctypes.c_long
+    wintrust.WTHelperProvDataFromStateData.argtypes = [ctypes.c_void_p]
+    wintrust.WTHelperProvDataFromStateData.restype = ctypes.c_void_p
+    wintrust.WTHelperGetProvSignerFromChain.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    wintrust.WTHelperGetProvSignerFromChain.restype = ctypes.POINTER(_CRYPT_PROVIDER_SGNR)
+    wintrust.WTHelperGetProvCertFromChain.argtypes = [ctypes.POINTER(_CRYPT_PROVIDER_SGNR), ctypes.c_uint32]
+    wintrust.WTHelperGetProvCertFromChain.restype = ctypes.POINTER(_CRYPT_PROVIDER_CERT)
+    crypt32.CertGetNameStringW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+    ]
+    crypt32.CertGetNameStringW.restype = ctypes.c_uint32
+
+    file_info = _WINTRUST_FILE_INFO(ctypes.sizeof(_WINTRUST_FILE_INFO), str(file_path), None, None)
+    wt_data = _WINTRUST_DATA()
+    wt_data.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
+    wt_data.dwUIChoice = wtd_ui_none
+    wt_data.fdwRevocationChecks = wtd_revoke_none
+    wt_data.dwUnionChoice = wtd_choice_file
+    wt_data.pFile = ctypes.pointer(file_info)
+    wt_data.dwStateAction = wtd_stateaction_verify
+    wt_data.dwProvFlags = (
+        wtd_disable_md2_md4
+        | wtd_revocation_check_chain_exclude_root
+        | wtd_cache_only_url_retrieval
+    )
+
+    try:
+        status = int(wintrust.WinVerifyTrust(invalid_hwnd, ctypes.byref(action_guid), ctypes.byref(wt_data)))
+        if status != 0:
+            raise HelperIntegrityError(
+                f"Authenticode verification failed for '{file_path.name}' (status {status & 0xFFFFFFFF:#010x})."
+            )
+        prov_data = wintrust.WTHelperProvDataFromStateData(wt_data.hWVTStateData)
+        if not prov_data:
+            raise HelperIntegrityError("Authenticode provider data unavailable after verification.")
+        sgnr = wintrust.WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0)
+        if not sgnr or sgnr.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_SGNR) or not sgnr.contents.csCertChain:
+            raise HelperIntegrityError("Authenticode signer chain unavailable after verification.")
+        prov_cert = wintrust.WTHelperGetProvCertFromChain(sgnr, 0)
+        if not prov_cert or prov_cert.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_CERT) or not prov_cert.contents.pCert:
+            raise HelperIntegrityError("Authenticode leaf certificate unavailable after verification.")
+        oid_param = ctypes.cast(sz_oid_common_name, ctypes.c_void_p)
+        name_len = int(
+            crypt32.CertGetNameStringW(prov_cert.contents.pCert, cert_name_attr_type, 0, oid_param, None, 0)
+        )
+        if name_len <= 1 or name_len > 512:
+            raise HelperIntegrityError("Unable to read Authenticode signer common name.")
+        name_buf = ctypes.create_unicode_buffer(name_len)
+        copied = int(
+            crypt32.CertGetNameStringW(prov_cert.contents.pCert, cert_name_attr_type, 0, oid_param, name_buf, name_len)
+        )
+        if copied != name_len or len(name_buf.value) + 1 != name_len:
+            raise HelperIntegrityError("Authenticode signer common name read was incomplete.")
+        if not secrets.compare_digest(name_buf.value.casefold(), expected_cn.casefold()):
+            raise HelperIntegrityError(
+                f"Authenticode signer mismatch for '{file_path.name}' (expected '{expected_cn}')."
+            )
+    finally:
+        if wt_data.hWVTStateData:
+            wt_data.dwStateAction = wtd_stateaction_close
+            wintrust.WinVerifyTrust(invalid_hwnd, ctypes.byref(action_guid), ctypes.byref(wt_data))
+            wt_data.hWVTStateData = None
+
+
 def _verify_installed_helper_and_launcher(
     *,
     component_label: str,
@@ -1218,8 +1389,16 @@ def _verify_installed_helper_and_launcher(
     expected_launcher_sha256: str | None,
     allow_unpinned_dev_mode: bool,
     verify_install_fn: Callable[[], ProtectedInstallationInfo] | None,
+    expected_launcher_signer: str | None = None,
+    authenticode_verify_fn: Callable[[Path, str], None] | None = None,
 ) -> tuple[ProtectedInstallationInfo, str]:
-    """Shared pre-launch gate verifying full manifest, helper pin, and launcher pin."""
+    """Shared pre-launch gate verifying full manifest, helper pin, launcher pin, and optional Authenticode signer."""
+    if getattr(sys, "frozen", False) and allow_unpinned_dev_mode:
+        raise HelperIntegrityError(
+            f"{component_label} cannot enable allow_unpinned_dev_mode in a frozen release build."
+        )
+
+    norm_signer = _normalize_optional_signer(expected_launcher_signer)
     normalized_launcher_sha = _normalize_required_sha256_pin(
         expected_launcher_sha256,
         label="expected_launcher_sha256",
@@ -1263,6 +1442,8 @@ def _verify_installed_helper_and_launcher(
             raise HelperIntegrityError(
                 "Installed native launcher SHA-256 does not match expected trusted pin."
             )
+        if norm_signer is not None:
+            (authenticode_verify_fn or verify_authenticode_signature_win32)(info.launcher_exe, norm_signer)
         return info, normalized_launcher_sha
 
     info = verify_protected_helper_installation(
@@ -1272,6 +1453,8 @@ def _verify_installed_helper_and_launcher(
         expected_launcher_sha256=normalized_launcher_sha,
         require_launcher=True,
     )
+    if norm_signer is not None:
+        (authenticode_verify_fn or verify_authenticode_signature_win32)(info.launcher_exe, norm_signer)
     return info, normalized_launcher_sha
 
 
@@ -1293,8 +1476,14 @@ def _assert_no_reparse_chain(target_path: Path, *, label: str = "launcher path")
         raise UnsafeHelperPathError(str(exc)) from exc
 
 
-def _verify_launcher_file_before_launch(launcher_path: Path, expected_launcher_sha256: str) -> None:
-    """Re-verify full reparse chain, hardlink, final path, file ACL, PE64, and SHA-256 right before launch."""
+def _verify_launcher_file_before_launch(
+    launcher_path: Path,
+    expected_launcher_sha256: str,
+    *,
+    expected_launcher_signer: str | None = None,
+    authenticode_verify_fn: Callable[[Path, str], None] | None = None,
+) -> None:
+    """Re-verify full reparse chain, hardlink, final path, file ACL, PE64, SHA-256, and optional signer right before launch."""
     _assert_no_reparse_chain(launcher_path, label="launcher path")
     try:
         launcher_bytes = read_safe_regular_file_bytes(launcher_path, max_bytes=MAX_INSTALLED_FILE_BYTES)
@@ -1307,6 +1496,9 @@ def _verify_launcher_file_before_launch(launcher_path: Path, expected_launcher_s
         raise HelperIntegrityError(
             "Native launcher SHA-256 changed or mismatched trusted pin prior to launch."
         )
+    norm_signer = _normalize_optional_signer(expected_launcher_signer)
+    if norm_signer is not None:
+        (authenticode_verify_fn or verify_authenticode_signature_win32)(launcher_path, norm_signer)
 
 
 def _prepare_native_launcher_launch(
@@ -1354,11 +1546,18 @@ def _launch_elevated_native_launcher(
     expected_launcher_sha256: str,
     label: str,
     reverify_on_disk: bool,
+    expected_launcher_signer: str | None = None,
+    authenticode_verify_fn: Callable[[Path, str], None] | None = None,
     on_child_handle: Callable[[object], None] | None = None,
 ) -> tuple[object, int]:
     """Shared elevation call launching exact `mytunnel_launcher.exe` with no shell and no fallback."""
     if reverify_on_disk:
-        _verify_launcher_file_before_launch(launcher_path, expected_launcher_sha256)
+        _verify_launcher_file_before_launch(
+            launcher_path,
+            expected_launcher_sha256,
+            expected_launcher_signer=expected_launcher_signer,
+            authenticode_verify_fn=authenticode_verify_fn,
+        )
 
     sei = sei_cls()
     sei.cbSize = ctypes.sizeof(sei_cls)  # type: ignore[attr-defined]
@@ -1615,6 +1814,8 @@ def _win32_overlapped_ipc_roundtrip(
     framed_request: bytes,
     *,
     expected_launcher_sha256: str | None = None,
+    expected_launcher_signer: str | None = None,
+    authenticode_verify_fn: Callable[[Path, str], None] | None = None,
     connect_timeout_s: float = INFINITE_TIMEOUT_DEFAULT_CONNECT_S,
     io_timeout_s: float = DEFAULT_IO_TIMEOUT_S,
     cancel_wait_ms: int = CANCEL_COMPLETION_TIMEOUT_MS,
@@ -1667,9 +1868,9 @@ def _win32_overlapped_ipc_roundtrip(
     if win32_apis is not None:
         kernel32, advapi32, shell32 = win32_apis
     else:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        advapi32 = ctypes.WinDLL("advapi32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        shell32 = ctypes.WinDLL("shell32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
 
         kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         kernel32.LocalFree.restype = ctypes.c_void_p
@@ -1821,6 +2022,8 @@ def _win32_overlapped_ipc_roundtrip(
                 expected_launcher_sha256=norm_launcher_pin,
                 label="elevated helper",
                 reverify_on_disk=(win32_apis is None),
+                expected_launcher_signer=expected_launcher_signer,
+                authenticode_verify_fn=authenticode_verify_fn,
                 on_child_handle=_adopt_control_child,
             )
         except Exception as launch_exc:
@@ -2014,16 +2217,24 @@ class ElevationBridge:
         program_files_root: Path | None = None,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
+        authenticode_verify_fn: Callable[[Path, str], None] | None = None,
         allow_unpinned_dev_mode: bool = False,
         connect_timeout_s: float = INFINITE_TIMEOUT_DEFAULT_CONNECT_S,
         io_timeout_s: float = DEFAULT_IO_TIMEOUT_S,
         verify_install_fn: Callable[[], ProtectedInstallationInfo] | None = None,
         ipc_roundtrip_fn: Callable[[ProtectedInstallationInfo, str, int, bytes], bytes] | None = None,
     ) -> None:
+        if getattr(sys, "frozen", False) and bool(allow_unpinned_dev_mode):
+            raise HelperIntegrityError(
+                "Elevation bridge cannot enable allow_unpinned_dev_mode in a frozen release build."
+            )
         self._install_root = install_root
         self._program_files_root = program_files_root
         self._expected_helper_sha256 = expected_helper_sha256
         self._expected_launcher_sha256 = expected_launcher_sha256
+        self._expected_launcher_signer = _normalize_optional_signer(expected_launcher_signer)
+        self._authenticode_verify_fn = authenticode_verify_fn
         self._allow_unpinned_dev_mode = bool(allow_unpinned_dev_mode)
         self._connect_timeout_s = connect_timeout_s
         self._io_timeout_s = io_timeout_s
@@ -2039,6 +2250,8 @@ class ElevationBridge:
             expected_launcher_sha256=self._expected_launcher_sha256,
             allow_unpinned_dev_mode=self._allow_unpinned_dev_mode,
             verify_install_fn=self._verify_install_fn,
+            expected_launcher_signer=self._expected_launcher_signer,
+            authenticode_verify_fn=self._authenticode_verify_fn,
         )
 
     def check_helper_installation(self) -> ProtectedInstallationInfo:
@@ -2085,6 +2298,8 @@ class ElevationBridge:
                 pid,
                 payload,
                 expected_launcher_sha256=norm_launcher_sha,
+                expected_launcher_signer=self._expected_launcher_signer,
+                authenticode_verify_fn=self._authenticode_verify_fn,
                 connect_timeout_s=self._connect_timeout_s,
                 io_timeout_s=self._io_timeout_s,
             )
@@ -2329,6 +2544,8 @@ class _PersistentWin32TelemetryPipeTransport:
         gui_pid: int,
         *,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
+        authenticode_verify_fn: Callable[[Path, str], None] | None = None,
         connect_timeout_s: float = INFINITE_TIMEOUT_DEFAULT_CONNECT_S,
         io_timeout_s: float = DEFAULT_TELEMETRY_IO_TIMEOUT_S,
         cancel_wait_ms: int = CANCEL_COMPLETION_TIMEOUT_MS,
@@ -2353,6 +2570,8 @@ class _PersistentWin32TelemetryPipeTransport:
         self._launcher_path = launcher_path
         self._launcher_params = launcher_params
         self._expected_launcher_sha256 = norm_launcher_pin
+        self._expected_launcher_signer = expected_launcher_signer
+        self._authenticode_verify_fn = authenticode_verify_fn
         self._connect_timeout_s = connect_timeout_s
         self._io_timeout_s = io_timeout_s
         self._cancel_wait_ms = cancel_wait_ms
@@ -2411,9 +2630,9 @@ class _PersistentWin32TelemetryPipeTransport:
         if self._win32_apis is not None:
             kernel32, advapi32, shell32 = self._win32_apis
         else:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+            advapi32 = ctypes.WinDLL("advapi32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+            shell32 = ctypes.WinDLL("shell32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
             kernel32.LocalFree.argtypes = [ctypes.c_void_p]
             kernel32.LocalFree.restype = ctypes.c_void_p
             kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -2576,6 +2795,8 @@ class _PersistentWin32TelemetryPipeTransport:
                     expected_launcher_sha256=self._expected_launcher_sha256,
                     label="elevated telemetry helper",
                     reverify_on_disk=(self._win32_apis is None),
+                    expected_launcher_signer=self._expected_launcher_signer,
+                    authenticode_verify_fn=self._authenticode_verify_fn,
                     on_child_handle=_adopt_telemetry_child,
                 )
             except Exception as launch_exc:
@@ -2859,16 +3080,24 @@ class TelemetryBridgeSession:
         program_files_root: Path | None = None,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
+        authenticode_verify_fn: Callable[[Path, str], None] | None = None,
         allow_unpinned_dev_mode: bool = False,
         connect_timeout_s: float = INFINITE_TIMEOUT_DEFAULT_CONNECT_S,
         io_timeout_s: float = DEFAULT_TELEMETRY_IO_TIMEOUT_S,
         verify_install_fn: Callable[[], ProtectedInstallationInfo] | None = None,
         transport_factory_fn: Callable[[ProtectedInstallationInfo, str, int], object] | None = None,
     ) -> None:
+        if getattr(sys, "frozen", False) and bool(allow_unpinned_dev_mode):
+            raise HelperIntegrityError(
+                "Telemetry bridge cannot enable allow_unpinned_dev_mode in a frozen release build."
+            )
         self._install_root = install_root
         self._program_files_root = program_files_root
         self._expected_helper_sha256 = expected_helper_sha256
         self._expected_launcher_sha256 = expected_launcher_sha256
+        self._expected_launcher_signer = _normalize_optional_signer(expected_launcher_signer)
+        self._authenticode_verify_fn = authenticode_verify_fn
         self._allow_unpinned_dev_mode = bool(allow_unpinned_dev_mode)
         self._connect_timeout_s = connect_timeout_s
         self._io_timeout_s = io_timeout_s
@@ -2907,6 +3136,8 @@ class TelemetryBridgeSession:
             expected_launcher_sha256=self._expected_launcher_sha256,
             allow_unpinned_dev_mode=self._allow_unpinned_dev_mode,
             verify_install_fn=self._verify_install_fn,
+            expected_launcher_signer=self._expected_launcher_signer,
+            authenticode_verify_fn=self._authenticode_verify_fn,
         )
 
     def open(self, tunnel_name: str) -> TelemetryResponse:
@@ -2931,6 +3162,8 @@ class TelemetryBridgeSession:
                 pipe_name,
                 gui_pid,
                 expected_launcher_sha256=norm_launcher_sha,
+                expected_launcher_signer=self._expected_launcher_signer,
+                authenticode_verify_fn=self._authenticode_verify_fn,
                 connect_timeout_s=self._connect_timeout_s,
                 io_timeout_s=self._io_timeout_s,
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap
@@ -15,12 +16,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-ICONS_DIR = Path(__file__).resolve().parent.parent / "resources" / "icons"
+
+def resolve_resources_dir() -> Path:
+    """Resolve the `resources/` directory in both source runs and frozen PyInstaller `--onedir` builds."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        return Path(meipass) / "resources"
+    return Path(__file__).resolve().parent.parent / "resources"
+
+
+ICONS_DIR = resolve_resources_dir() / "icons"
 
 
 def load_icon(filename: str) -> QIcon:
     """Load an SVG icon safely from `resources/icons/`."""
-    path = ICONS_DIR / filename
+    path = resolve_resources_dir() / "icons" / filename
     if path.exists():
         return QIcon(str(path))
     return QIcon()

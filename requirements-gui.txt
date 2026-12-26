@@ -1,0 +1,4 @@
+# Minimal runtime dependencies for packaging the MyTunnel desktop GUI.
+# Excludes PySide6 metapackage extras (Addons, Pdf, WebEngine, tools) and pytest.
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1

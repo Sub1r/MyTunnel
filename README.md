@@ -10,7 +10,8 @@
 - **Milestone 2 (Source complete):** WireGuard for Windows detection (Registry, environment paths, PE file version, permission check), safe `.conf` validation (blocking `PreUp`/`PostUp`/`PreDown`/`PostDown`/`Table`), user-scoped Windows DPAPI profile vault (`.conf.dpapi`), and dashboard/profile integration.
 - **Milestone 3 (Source implemented; non-privileged tests only):** Protected elevated helper (`core/elevated_helper.py`), Administrator helper installer (`scripts/install_protected_helper.ps1`), named-pipe `ElevationBridge`, `WireGuardManager`, and dashboard background worker integration.
 - **Milestone 4 (Source implemented; non-privileged tests only):** Pure WireGuard telemetry parser and transfer-rate engine (`core/connection_monitor.py`), persistent read-only telemetry IPC session, and dashboard live-monitoring integration.
-- **Milestone 5 (In progress):** Native Windows x64 bootstrap launcher (`native/mytunnel_launcher.c`) compiled locally with MSVC and ACL-harness tested (42/42), with source-level installer and elevation-bridge integration (non-privileged tests). **Pending:** native launcher runtime execution tests, independently trusted launcher pin or Authenticode signing, live diagnostics (`core/diagnostics.py`), and on-demand HTTPS public IP lookup (`core/network_info.py`).
+- **Milestone 5 (In progress):** Native Windows x64 bootstrap launcher (`native/mytunnel_launcher.c`) compiled locally with MSVC and ACL-harness tested (42/42), with source-level installer and elevation-bridge integration (non-privileged tests). On-demand HTTPS Public IP Check (`core/network_info.py`) and monotonic connection-duration tracking are implemented and covered by non-privileged tests (released in source-only preview `v0.1.0-alpha.2`). Frozen-build release pin loading (`core._release_pins`), CLI override lockout, and optional `WinVerifyTrust` Authenticode verification are implemented at source level (non-privileged tests). **Pending:** remaining elevated native launcher runtime scenarios, live diagnostics (`core/diagnostics.py`), code signing, and Windows installer packaging.
+- **Target OS (planned release):** Currently supported **Windows 11 x64** releases (**25H2** and **26H2**). Windows 11 23H2 and 24H2 Home/Pro are not targeted as supported release platforms.
 - **Real VPN & release validation (Pending):** Full `Program Files` installation, end-to-end WireGuard handshake/routing tests, Windows release packaging, and final security review have not been performed.
 
 ## Setup (Windows PowerShell)
@@ -57,6 +58,9 @@ py -3.13 -m venv .venv
 - [Architecture Overview](docs/architecture.md)
 - [Security Architecture](docs/security.md)
 - [Ubuntu WireGuard Server Guide](docs/server_setup.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+- [Qt / PySide6 Relinking Guide](docs/QT_RELINKING.md)
+- [Code Signing Policy (Draft)](docs/CODE_SIGNING_POLICY.md)
 
 ## License
-MyTunnel is licensed under the [MIT License](LICENSE). Third-party components, dependencies, and external binaries retain their own respective license terms.
+MyTunnel is licensed under the [MIT License](LICENSE). Third-party components, dependencies, and external binaries retain their own respective license terms; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

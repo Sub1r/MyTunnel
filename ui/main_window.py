@@ -41,6 +41,7 @@ class MainWindow(QMainWindow):
         telemetry_worker_factory: Callable[[], TelemetrySessionWorker] | None = None,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.settings = settings or AppSettings()
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
             telemetry_worker_factory=telemetry_worker_factory,
             expected_helper_sha256=expected_helper_sha256,
             expected_launcher_sha256=expected_launcher_sha256,
+            expected_launcher_signer=expected_launcher_signer,
         )
         self.dashboard.snapshot_updated.connect(self._update_status_bar_from_snapshot)
         self.dashboard.all_operations_finished.connect(self._complete_deferred_close)

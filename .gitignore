@@ -1,5 +1,6 @@
 # Python virtual environments & bytecode
 .venv/
+/.venv-packaging/
 venv/
 __pycache__/
 *.py[cod]
@@ -10,6 +11,7 @@ htmlcov/
 dist/
 build/
 /native/build/
+/core/_release_pins.py
 *.egg-info/
 
 # SECURITY: Never commit WireGuard configs, private keys, or secrets

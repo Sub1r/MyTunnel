@@ -1,0 +1,378 @@
+name: Build Release Artifacts (Unsigned Staging)
+
+# Least-privilege two-stage Windows x64 build workflow.
+# Uploads internal build artifacts only — NEVER creates or publishes GitHub Releases,
+# and NEVER submits binaries to SignPath Foundation automatically.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run non-privileged pytest suite in Job 2"
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# Note for future SignPath Foundation integration:
+# Pin all GitHub Actions below (actions/checkout, actions/setup-python,
+# actions/upload-artifact, actions/download-artifact) to verified full 40-char
+# commit SHAs before submitting a SignPath Foundation application.
+
+jobs:
+  build-native-launcher:
+    name: Stage 1 — Build Native Launcher (x64)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Pin to full commit SHA before SignPath application.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Setup Python 3.13.17 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+          architecture: "x64"
+
+      - name: Build native launcher and run 42-case ACL harness (MSVC x64)
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $pythonInclude = (python -c "import sysconfig; print(sysconfig.get_path('include'))").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $pythonInclude "Python.h"))) {
+            throw "Unable to locate CPython 3.13 include directory (got '$pythonInclude')."
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $vsInstall) {
+            throw "Visual Studio x64 C++ Build Tools installation not found."
+          }
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            throw "vcvars64.bat not found at $vcvars"
+          }
+
+          $repoRoot = (Get-Location).Path
+          $cmdScript = Join-Path $env:RUNNER_TEMP "build_stage1.cmd"
+          $cmdLines = @(
+            "@echo off",
+            "call `"$vcvars`" || exit /b 1",
+            "cd /d `"$repoRoot`" || exit /b 1",
+            "call `"native\build_mytunnel_launcher.cmd`" `"$pythonInclude`" || exit /b 1",
+            "cl.exe /nologo /std:c17 /W4 /WX /O2 /MT /GS /sdl /utf-8 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /I`"$pythonInclude`" /Fo:native\build\x64\test_mytunnel_acl.obj native\test_mytunnel_acl.c /link /SUBSYSTEM:CONSOLE /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /NODEFAULTLIB:python313.lib /NODEFAULTLIB:python3.lib kernel32.lib shell32.lib ole32.lib advapi32.lib uuid.lib /OUT:native\build\x64\test_mytunnel_acl.exe || exit /b 1",
+            "`"native\build\x64\test_mytunnel_acl.exe`" || exit /b 1"
+          )
+          Set-Content -LiteralPath $cmdScript -Value $cmdLines -Encoding ASCII
+
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            $buildLog = @(& cmd.exe /c "`"$cmdScript`"" 2>&1)
+            $exitCode = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevErrorAction
+          }
+          $buildLog | ForEach-Object { "$_" } | Out-Host
+          if ($exitCode -ne 0) {
+            throw "Stage 1 native launcher build or ACL test failed (exit $exitCode)."
+          }
+          if (-not (($buildLog | ForEach-Object { "$_" }) -join "`n" -match "All 42 ACL validation test cases passed\.")) {
+            throw "Expected 'All 42 ACL validation test cases passed.' in ACL harness output."
+          }
+
+      - name: Stage launcher binary and SHA-256 manifest
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $stageDir = Join-Path (Get-Location).Path "stage1-out"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $launcherSrc = "native\build\x64\mytunnel_launcher.exe"
+          $helperSrc = "core\elevated_helper.py"
+          Copy-Item -LiteralPath $launcherSrc -Destination (Join-Path $stageDir "mytunnel_launcher.exe") -Force
+
+          $launcherSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $launcherSrc).Hash.ToLowerInvariant()
+          $helperSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $helperSrc).Hash.ToLowerInvariant()
+          $sums = @(
+            "$launcherSha  mytunnel_launcher.exe",
+            "$helperSha  core/elevated_helper.py"
+          )
+          $sumsPath = Join-Path $stageDir "SHA256SUMS-stage1.txt"
+          Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ASCII
+          Get-Content -LiteralPath $sumsPath | Out-Host
+
+      # Future SignPath Foundation signing hook:
+      # For signed releases, insert SignPath signing of `mytunnel_launcher.exe`
+      # BETWEEN Job 1 (`build-native-launcher`) and Job 2 (`build-gui-onedir`),
+      # and regenerate `SHA256SUMS-stage1.txt` from the *signed* launcher.
+      # Job 2 MUST hash the final signed launcher when generating `core/_release_pins.py`.
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Upload Stage 1 native launcher artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mytunnel-native-launcher-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            stage1-out/mytunnel_launcher.exe
+            stage1-out/SHA256SUMS-stage1.txt
+
+  build-gui-onedir:
+    name: Stage 2 — Build Desktop GUI --onedir (Unsigned)
+    needs: build-native-launcher
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Pin to full commit SHA before SignPath application.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Setup Python 3.13.17 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+          architecture: "x64"
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Download Stage 1 native launcher artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mytunnel-native-launcher-x64
+          path: stage1
+
+      - name: Verify Stage 1 launcher and helper SHA-256 against SHA256SUMS-stage1.txt
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $sumsPath = "stage1\SHA256SUMS-stage1.txt"
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw "Missing $sumsPath"
+          }
+          $checks = @(
+            @{ Label = "mytunnel_launcher.exe"; Path = "stage1\mytunnel_launcher.exe"; Pattern = "\s+mytunnel_launcher\.exe$" },
+            @{ Label = "core/elevated_helper.py"; Path = "core\elevated_helper.py"; Pattern = "\s+core/elevated_helper\.py$" }
+          )
+          foreach ($chk in $checks) {
+            if (-not (Test-Path -LiteralPath $chk.Path -PathType Leaf)) {
+              throw "Missing $($chk.Path)"
+            }
+            $line = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match $chk.Pattern } | Select-Object -First 1
+            if (-not $line) {
+              throw "No SHA-256 entry for $($chk.Label) in $sumsPath"
+            }
+            $expectedSha = ($line -split "\s+")[0].Trim().ToLowerInvariant()
+            if ($expectedSha -notmatch "^[0-9a-f]{64}$") {
+              throw "Malformed expected SHA-256 for $($chk.Label) in $sumsPath"
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $chk.Path).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Stage 1 SHA-256 mismatch for $($chk.Label) (expected=$expectedSha, actual=$actualSha)"
+            }
+            Write-Output "[PASS] Stage 1 $($chk.Label) SHA-256 verified: $actualSha"
+          }
+
+      - name: Run non-privileged pytest suite
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          python -m venv .venv-test
+          .\.venv-test\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements.txt
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installing requirements.txt failed (exit $LASTEXITCODE)."
+          }
+          .\.venv-test\Scripts\python.exe -m pytest -q --ignore=tests/test_dpapi_wireguard_integration.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "pytest suite failed (exit $LASTEXITCODE)."
+          }
+
+      - name: Build unsigned desktop GUI --onedir package
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          .\scripts\build_gui_onedir.ps1 `
+            -LauncherExe "stage1\mytunnel_launcher.exe" `
+            -HelperPy "core\elevated_helper.py" `
+            -RequireAuthenticode "false" `
+            -PythonExe (Get-Command python).Source
+
+      - name: Generate Stage 2 SHA-256 manifest
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $launcherSha = (Get-FileHash -Algorithm SHA256 -LiteralPath "stage1\mytunnel_launcher.exe").Hash.ToLowerInvariant()
+          $helperSha = (Get-FileHash -Algorithm SHA256 -LiteralPath "core\elevated_helper.py").Hash.ToLowerInvariant()
+          $guiSha = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\MyTunnel\MyTunnel.exe").Hash.ToLowerInvariant()
+          $sums = @(
+            "$launcherSha  mytunnel_launcher.exe",
+            "$helperSha  core/elevated_helper.py",
+            "$guiSha  dist/MyTunnel/MyTunnel.exe"
+          )
+          $sumsPath = "SHA256SUMS-stage2.txt"
+          Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ASCII
+          Get-Content -LiteralPath $sumsPath | Out-Host
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Upload internal unsigned Stage 2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mytunnel-desktop-onedir-unsigned-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            dist/MyTunnel/**
+            SHA256SUMS-stage2.txt
+
+  # Future SignPath Foundation signing hooks:
+  # 1. Sign `dist/MyTunnel/MyTunnel.exe` AFTER Job 2 (`build-gui-onedir`) and BEFORE Job 3 (`build-installer-inno`).
+  # 2. Sign `MyTunnelSetup-<version>-x64.exe` AFTER Job 3 (`build-installer-inno`).
+  build-installer-inno:
+    name: Stage 3 — Build Inno Setup 6 Installer (Unsigned)
+    needs: [build-native-launcher, build-gui-onedir]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Pin to full commit SHA before SignPath application.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Download Stage 1 native launcher artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mytunnel-native-launcher-x64
+          path: stage1
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Download Stage 2 desktop GUI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mytunnel-desktop-onedir-unsigned-x64
+          path: stage2
+
+      - name: Verify Stage 1 and Stage 2 inputs against SHA256SUMS-stage2.txt
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $sumsPath = "stage2\SHA256SUMS-stage2.txt"
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw "Missing $sumsPath"
+          }
+          $checks = @(
+            @{ Label = "mytunnel_launcher.exe"; Path = "stage1\mytunnel_launcher.exe"; Pattern = "\s+mytunnel_launcher\.exe$" },
+            @{ Label = "core/elevated_helper.py"; Path = "core\elevated_helper.py"; Pattern = "\s+core/elevated_helper\.py$" },
+            @{ Label = "dist/MyTunnel/MyTunnel.exe"; Path = "stage2\dist\MyTunnel\MyTunnel.exe"; Pattern = "\s+dist/MyTunnel/MyTunnel\.exe$" }
+          )
+          foreach ($chk in $checks) {
+            if (-not (Test-Path -LiteralPath $chk.Path -PathType Leaf)) {
+              throw "Missing $($chk.Path)"
+            }
+            $line = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match $chk.Pattern } | Select-Object -First 1
+            if (-not $line) {
+              throw "No SHA-256 entry for $($chk.Label) in $sumsPath"
+            }
+            $expectedSha = ($line -split "\s+")[0].Trim().ToLowerInvariant()
+            if ($expectedSha -notmatch "^[0-9a-f]{64}$") {
+              throw "Malformed expected SHA-256 for $($chk.Label) in $sumsPath"
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $chk.Path).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Stage 2 SHA-256 mismatch for $($chk.Label) (expected=$expectedSha, actual=$actualSha)"
+            }
+            Write-Output "[PASS] Stage 2 $($chk.Label) SHA-256 verified: $actualSha"
+          }
+
+      - name: Download and verify official CPython 3.13.17 embeddable ZIP
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $targetDir = "stage3-inputs"
+          $zipPath = Join-Path $targetDir "python-3.13.17-embed-amd64.zip"
+          $expectedZipSha = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
+          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip" -OutFile $zipPath -UseBasicParsing
+          $actualZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          if ($actualZipSha -ne $expectedZipSha) {
+            throw "Official CPython 3.13.17 embeddable ZIP SHA-256 mismatch (expected=$expectedZipSha, actual=$actualZipSha)"
+          }
+          Write-Output "[PASS] Official CPython 3.13.17 embeddable ZIP verified: $actualZipSha"
+
+      - name: Build unsigned Inno Setup 6 installer
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          .\scripts\build_installer_inno.ps1 `
+            -GuiDistDir "stage2\dist\MyTunnel" `
+            -LauncherExe "stage1\mytunnel_launcher.exe" `
+            -HelperPy "core\elevated_helper.py" `
+            -InstallerScript "scripts\install_protected_helper.ps1" `
+            -PythonEmbedZip "stage3-inputs\python-3.13.17-embed-amd64.zip" `
+            -OutputDir "dist\installer"
+
+      - name: Generate Stage 3 SHA-256 manifest
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $instCandidates = @(Get-ChildItem -LiteralPath "dist\installer" -Filter "MyTunnelSetup-*.exe" -File)
+          if ($instCandidates.Count -ne 1) {
+            throw "Expected strictly 1 built MyTunnelSetup-*.exe under dist\installer, found $($instCandidates.Count)."
+          }
+          $instExe = $instCandidates[0]
+          $sums = @(
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $instExe.FullName).Hash.ToLowerInvariant())  $($instExe.Name)",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath 'stage2\dist\MyTunnel\MyTunnel.exe').Hash.ToLowerInvariant())  dist/MyTunnel/MyTunnel.exe",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath 'stage1\mytunnel_launcher.exe').Hash.ToLowerInvariant())  mytunnel_launcher.exe",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath 'core\elevated_helper.py').Hash.ToLowerInvariant())  core/elevated_helper.py",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath 'scripts\install_protected_helper.ps1').Hash.ToLowerInvariant())  scripts/install_protected_helper.ps1",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath 'stage3-inputs\python-3.13.17-embed-amd64.zip').Hash.ToLowerInvariant())  python-3.13.17-embed-amd64.zip"
+          )
+          $sumsPath = "dist\installer\SHA256SUMS-stage3.txt"
+          Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ASCII
+          Get-Content -LiteralPath $sumsPath | Out-Host
+
+      # Pin to full commit SHA before SignPath application.
+      - name: Upload internal unsigned Stage 3 installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mytunnel-installer-unsigned-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            dist/installer/MyTunnelSetup-*.exe
+            dist/installer/SHA256SUMS-stage3.txt

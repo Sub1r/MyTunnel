@@ -868,6 +868,7 @@ class DashboardPages(QWidget):
         network_info_service: NetworkInfoService | None = None,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.settings = settings
@@ -876,12 +877,14 @@ class DashboardPages(QWidget):
             config_manager=self.config_manager,
             expected_helper_sha256=expected_helper_sha256,
             expected_launcher_sha256=expected_launcher_sha256,
+            expected_launcher_signer=expected_launcher_signer,
         )
         self._worker_factory = worker_factory
         self._telemetry_worker_factory = telemetry_worker_factory
         self._network_info_service = network_info_service or NetworkInfoService()
         self._expected_helper_sha256 = expected_helper_sha256
         self._expected_launcher_sha256 = expected_launcher_sha256
+        self._expected_launcher_signer = expected_launcher_signer
         self._global_tunnel_inspector_fn = global_tunnel_inspector_fn
         self._selected_profile_name: str | None = None
 
@@ -3131,6 +3134,7 @@ class DashboardPages(QWidget):
             session_factory=lambda: TelemetryBridgeSession(
                 expected_helper_sha256=self._expected_helper_sha256,
                 expected_launcher_sha256=self._expected_launcher_sha256,
+                expected_launcher_signer=self._expected_launcher_signer,
             ),
             poll_interval_ms=self.settings.auto_refresh_ms,
         )

@@ -43,6 +43,7 @@ SECRET_KEYS = frozenset({"privatekey", "presharedkey"})
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 CRYPTPROTECT_LOCAL_MACHINE = 0x4
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
 
 class ConfigValidationError(ValueError):
@@ -88,8 +89,8 @@ def dpapi_protect(
             ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
         ]
 
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32 = ctypes.WinDLL("crypt32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
 
     crypt32.CryptProtectData.argtypes = [
         ctypes.POINTER(DATA_BLOB),
@@ -140,8 +141,8 @@ def dpapi_unprotect(protected_blob: bytes) -> bytes:
             ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
         ]
 
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32 = ctypes.WinDLL("crypt32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
 
     crypt32.CryptUnprotectData.argtypes = [
         ctypes.POINTER(DATA_BLOB),

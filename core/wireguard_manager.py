@@ -121,13 +121,16 @@ def _parse_executable_path(raw_command: str) -> Path | None:
     return Path(cleaned.strip('"'))
 
 
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+
+
 def read_windows_pe_version(exe_path: Path) -> str | None:
     """Read ProductVersion/FileVersion directly from a Windows PE binary without executing it."""
     if sys.platform != "win32" or not exe_path.is_file():
         return None
 
     try:
-        version_dll = ctypes.WinDLL("version", use_last_error=True)
+        version_dll = ctypes.WinDLL("version.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
 
         class VS_FIXEDFILEINFO(ctypes.Structure):
             _fields_ = [
@@ -211,7 +214,10 @@ def default_is_admin() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        shell32 = ctypes.WinDLL("shell32.dll", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        shell32.IsUserAnAdmin.argtypes = []
+        shell32.IsUserAnAdmin.restype = ctypes.c_int
+        return bool(shell32.IsUserAnAdmin())
     except (OSError, AttributeError):
         return False
 
@@ -350,6 +356,7 @@ class WireGuardManager:
         *,
         expected_helper_sha256: str | None = None,
         expected_launcher_sha256: str | None = None,
+        expected_launcher_signer: str | None = None,
         allow_unpinned_dev_mode: bool = False,
     ) -> None:
         self._env = env if env is not None else os.environ
@@ -362,6 +369,7 @@ class WireGuardManager:
         self._elevation_bridge = elevation_bridge or ElevationBridge(
             expected_helper_sha256=expected_helper_sha256,
             expected_launcher_sha256=expected_launcher_sha256,
+            expected_launcher_signer=expected_launcher_signer,
             allow_unpinned_dev_mode=allow_unpinned_dev_mode,
         )
         self._service_inspector_fn = service_inspector_fn or inspect_service_via_scm
